@@ -3449,6 +3449,69 @@ test "readiness from cold start negotiates WAN and LAN leases and resolves gatew
     _ = try Router.Protocols.Udp.parse(ip.get(.payload), ip);
 }
 
+test "DHCP client must reject unusable lease masks and gateways" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, std.testing.io, .{});
+    defer h.deinit();
+
+    // Positive control: a normal /24 lease with a unicast gateway is accepted.
+    try runWanDhcpHandshake(
+        &h,
+        alloc,
+        .{ 203, 0, 113, 50 },
+        .{ 203, 0, 113, 1 },
+        .{ 255, 255, 255, 0 },
+        .{ 203, 0, 113, 1 },
+        3600,
+    );
+    try std.testing.expect(State.wan_lease != null);
+
+    const cases = [_]struct {
+        offered: IPv4,
+        server: IPv4,
+        mask: IPv4,
+        gateway: IPv4,
+    }{
+        // A zero mask makes every address "on-link" for ARP and next-hop logic.
+        .{
+            .offered = .{ 203, 0, 113, 50 },
+            .server = .{ 203, 0, 113, 1 },
+            .mask = .{ 0, 0, 0, 0 },
+            .gateway = .{ 203, 0, 113, 255 },
+        },
+        // The gateway is the subnet broadcast address.
+        .{
+            .offered = .{ 203, 0, 113, 50 },
+            .server = .{ 203, 0, 113, 1 },
+            .mask = .{ 255, 255, 255, 0 },
+            .gateway = .{ 203, 0, 113, 255 },
+        },
+        // The offered address collides with the router's LAN address.
+        .{
+            .offered = .{ 192, 168, 86, 1 },
+            .server = .{ 203, 0, 113, 1 },
+            .mask = .{ 255, 255, 255, 0 },
+            .gateway = .{ 192, 168, 86, 1 },
+        },
+    };
+
+    for (cases) |case| {
+        h.setWanLease(null);
+        State.wan_transaction = null;
+        h.nic.resetLogs();
+        try runWanDhcpHandshake(
+            &h,
+            alloc,
+            case.offered,
+            case.server,
+            case.mask,
+            case.gateway,
+            3600,
+        );
+        try std.testing.expectEqual(@as(?DHCPv4Lease, null), State.wan_lease);
+    }
+}
+
 test "fragment identification allocation must not fail globally after one 16-bit wrap" {
     const alloc = std.testing.allocator;
     var table = try IPv4FragmentTable.init(alloc, std.testing.io, 4, .fromSeconds(30));
