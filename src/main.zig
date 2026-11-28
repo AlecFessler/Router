@@ -33,6 +33,8 @@ pub fn main(init: std.process.Init) !void {
         return error.InvalidArguments;
     }
 
+    Router.Debug.Cli.enabled = false;
+
     const cfg = loadConfig(init.gpa, init.io, config_path, .{
         .lan_rx_buffer_count = Mock.lan_rx_buffer_count,
         .wan_rx_buffer_count = Mock.wan_rx_buffer_count,

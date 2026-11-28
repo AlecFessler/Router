@@ -225,6 +225,7 @@ pub const Harness = struct {
         };
         errdefer self.deinit();
 
+        State.io = io;
         State.lan_ip = options.lan_ip;
         State.lan_subnet_mask = options.lan_subnet_mask;
         State.wan_lease = options.wan_lease;
@@ -3453,6 +3454,7 @@ test "unhandled packet logging must be rate limited" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const Unhandled = Router.Debug.Unhandled;
+    State.io = io;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

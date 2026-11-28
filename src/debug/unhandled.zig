@@ -1,5 +1,6 @@
 const std = @import("std");
-const IFace = @import("../nic/api.zig").IFace;
+const Router = @import("router");
+const IFace = Router.Nic.Api.IFace;
 
 const log = std.log.scoped(.unhandled);
 const max_bytes = 4 * 1024 * 1024;
@@ -51,6 +52,67 @@ pub const Observation = struct {
 };
 pub threadlocal var observation: ?*Observation = null;
 
+const max_per_second = 5;
+const max_reasons = 16;
+const clock_check_interval = 8;
+
+const Bucket = struct {
+    reason: []const u8 = "",
+    tokens: u8 = 0,
+    last_refill_ms: i64 = 0,
+    suppressed: usize = 0,
+    checks: u8 = 0,
+};
+
+threadlocal var buckets: [max_reasons]Bucket = [_]Bucket{.{}} ** max_reasons;
+threadlocal var overflow: Bucket = .{};
+
+fn bucketFor(reason: []const u8) *Bucket {
+    for (&buckets) |*bucket| {
+        if (bucket.reason.len == 0 or std.mem.eql(u8, bucket.reason, reason)) {
+            if (bucket.reason.len == 0) {
+                bucket.reason = reason;
+                bucket.tokens = max_per_second;
+            }
+            return bucket;
+        }
+    }
+    if (overflow.reason.len == 0) {
+        overflow.reason = reason;
+        overflow.tokens = max_per_second;
+    }
+    return &overflow;
+}
+
+fn allowLog(io: std.Io, comptime reason: []const u8) bool {
+    const bucket = bucketFor(reason);
+    if (bucket.tokens > 0) {
+        bucket.tokens -= 1;
+        return true;
+    }
+
+    bucket.suppressed += 1;
+    bucket.checks +%= 1;
+    if (bucket.checks < clock_check_interval) return false;
+    bucket.checks = 0;
+
+    const now_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    if (bucket.last_refill_ms == 0) {
+        // Start the window when the burst first exceeds the budget.
+        bucket.last_refill_ms = now_ms;
+        return false;
+    }
+    if (now_ms < bucket.last_refill_ms or now_ms - bucket.last_refill_ms < 1000) return false;
+
+    bucket.last_refill_ms = now_ms;
+    if (bucket.suppressed > 0) {
+        log.warn("suppressed {d} unhandled reports for {s}", .{ bucket.suppressed, reason });
+        bucket.suppressed = 0;
+    }
+    bucket.tokens = max_per_second - 1;
+    return true;
+}
+
 fn warn(comptime format: []const u8, args: anytype) void {
     if (comptime @import("builtin").is_test or @hasDecl(@import("root"), "trace_router_handlers")) {
         if (observation) |report_line| {
@@ -65,6 +127,7 @@ fn warn(comptime format: []const u8, args: anytype) void {
 
 pub fn report(iface: IFace, comptime format: []const u8, args: anytype) void {
     seen = true;
+    if (observation == null and !allowLog(Router.State.io, format)) return;
     if (packet_id) |id| {
         warn("packet={} ingress={s} " ++ format, .{ id, @tagName(iface) } ++ args);
     } else {
