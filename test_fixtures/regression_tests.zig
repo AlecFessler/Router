@@ -3444,3 +3444,15 @@ test "readiness from cold start negotiates WAN and LAN leases and resolves gatew
     try std.testing.expectEqual(peer, ip.get(.dst));
     _ = try Router.Protocols.Udp.parse(ip.get(.payload), ip);
 }
+
+test "fragment identification allocation must not fail globally after one 16-bit wrap" {
+    const alloc = std.testing.allocator;
+    var table = try IPv4FragmentTable.init(alloc, std.testing.io, 4, .fromSeconds(30));
+    defer table.table.deinit(alloc);
+
+    for (0..65536) |_| _ = try table.allocateIdentification();
+
+    // Wrapping one 16-bit counter must not make every new fragmented flow fail
+    // until the timeout; the allocator needs a per-flow/reuse strategy.
+    _ = table.allocateIdentification() catch return error.TestUnexpectedResult;
+}
