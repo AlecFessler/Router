@@ -650,8 +650,10 @@ pub const Packets = struct {
         try appendU16(&list, alloc, 0); // checksum placeholder
         try appendBytes(&list, alloc, opts.payload);
 
-        const checksum = opts.checksum orelse
-            transportChecksum(src, dst, 17, length, list.items);
+        const checksum = opts.checksum orelse value: {
+            const sum = transportChecksum(src, dst, 17, length, list.items);
+            break :value if (sum == 0) 0xffff else sum;
+        };
         writeU16At(list.items, 6, checksum);
         return list.toOwnedSlice(alloc);
     }
@@ -922,6 +924,7 @@ pub const DhcpClient = struct {
         vlan_tags: []const Packets.VlanTag = &.{},
         xid: u32 = 0x1122_3344,
         ciaddr: IPv4 = .{ 0, 0, 0, 0 },
+        requested_options: []const u8 = &.{},
         client_id: ?[]const u8 = null,
         requested_ip: ?IPv4 = null,
         server_id: ?IPv4 = null,
@@ -981,6 +984,7 @@ pub const DhcpClient = struct {
         if (opts.client_id) |id| try option(&list, alloc, 61, id);
         if (opts.requested_ip) |ip| try option(&list, alloc, 50, &ip);
         if (opts.server_id) |ip| try option(&list, alloc, 54, &ip);
+        if (opts.requested_options.len > 0) try option(&list, alloc, 55, opts.requested_options);
         try list.append(alloc, 255); // end
 
         return list.toOwnedSlice(alloc);
@@ -3476,4 +3480,15 @@ test "a repeated ARP address conflict must not make the router relinquish its WA
     // Defending the address is fine; giving up the lease on unauthenticated
     // ARP lets any on-link attacker take the WAN down with two packets.
     try std.testing.expect(State.wan_lease != null);
+}
+
+test "synthetic UDP encodes a computed zero checksum as all ones" {
+    const ip = [_]u8{0} ** 4;
+    const bytes = try Packets.udp(std.testing.allocator, ip, ip, .{
+        .src_port = 1,
+        .dst_port = 1,
+        .payload = &.{ 0xff, 0xd8 },
+    });
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqual(@as(u16, 0xffff), std.mem.readInt(u16, bytes[6..8], .big));
 }

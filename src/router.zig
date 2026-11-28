@@ -1,12 +1,17 @@
+pub const Config = @import("config.zig");
 pub const Debug = @import("debug/debug.zig");
 pub const Meta = @import("meta/meta.zig");
 pub const Nic = @import("nic/nic.zig");
 pub const Protocols = @import("protocols/protocols.zig");
+pub const Runtime = @import("runtime.zig");
 pub const State = @import("state.zig");
 pub const Tables = @import("tables/tables.zig");
 pub const TestFixtures = @import("test_fixtures");
 
 test {
+    _ = Config;
+    _ = Debug.NetworkSimulation;
+    _ = @import("debug/campaign.zig");
     _ = Meta.Checksum;
     _ = Meta.View;
     _ = Protocols.Arp;
@@ -24,4 +29,5 @@ test {
     _ = Tables.DhcpTable;
     _ = Tables.IPv4FragmentTable;
     _ = Tables.NatTable;
+    _ = Runtime;
 }

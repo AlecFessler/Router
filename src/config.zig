@@ -1,0 +1,125 @@
+//! Runtime router configuration and the RX-buffer capacity invariant.
+
+const std = @import("std");
+const Router = @import("router");
+const ArpWaitersTable = Router.Tables.ArpWaitersTable.ArpWaitersTable;
+
+pub const Config = struct {
+    lan_rx_buffer_count: usize = 0,
+    wan_rx_buffer_count: usize = 0,
+
+    fragment_capacity: u32 = 127,
+    arp_waiters_capacity: usize = 127,
+    arp_capacity: u32 = 256,
+    nat_capacity: u32 = 16_384,
+    arp_ttl_seconds: u32 = 300,
+    arp_waiters_timeout_seconds: u32 = 2,
+    fragment_timeout_seconds: u32 = 30,
+
+    pub const arp_handoff_buffers: usize = ArpWaitersTable.MAX_WAITERS_PER_NEIGHBOR;
+    pub const transient_buffers: usize = 2; // the up to one rx and one tx buffer any handler path may hold
+
+    pub fn fragmentBuffers(self: Config) !usize {
+        return std.math.mul(usize, self.fragment_capacity, 16);
+    }
+
+    pub fn arpBuffers(self: Config) !usize {
+        const queued = try std.math.mul(usize, self.arp_waiters_capacity, 16);
+        return std.math.add(usize, queued, arp_handoff_buffers);
+    }
+
+    pub fn validate(self: Config) !void {
+        if (self.fragment_capacity == 0 or
+            self.arp_waiters_capacity == 0 or
+            self.arp_capacity == 0 or
+            self.nat_capacity == 0)
+            return error.InvalidConfig;
+
+        if (self.arp_ttl_seconds == 0 or
+            self.arp_waiters_timeout_seconds == 0 or
+            self.fragment_timeout_seconds == 0)
+            return error.InvalidTimeout;
+
+        const needed = try std.math.add(
+            usize,
+            try std.math.add(usize, try self.fragmentBuffers(), try self.arpBuffers()),
+            transient_buffers,
+        );
+        if (needed > self.lan_rx_buffer_count) return error.InsufficientLanRxBuffers;
+        if (needed > self.wan_rx_buffer_count) return error.InsufficientWanRxBuffers;
+    }
+};
+
+const ConfigFile = struct {
+    fragment_capacity: ?u32 = null,
+    arp_waiters_capacity: ?usize = null,
+    arp_capacity: ?u32 = null,
+    nat_capacity: ?u32 = null,
+    arp_ttl_seconds: ?u32 = null,
+    arp_waiters_timeout_seconds: ?u32 = null,
+    fragment_timeout_seconds: ?u32 = null,
+};
+
+pub fn load(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    path: ?[]const u8,
+    base: Config,
+) !Config {
+    const file = path orelse return base;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file, alloc, .limited(64 * 1024));
+    defer alloc.free(bytes);
+
+    var parsed = try std.json.parseFromSlice(ConfigFile, alloc, bytes, .{
+        .ignore_unknown_fields = true,
+    });
+    defer parsed.deinit();
+
+    return .{
+        .lan_rx_buffer_count = base.lan_rx_buffer_count,
+        .wan_rx_buffer_count = base.wan_rx_buffer_count,
+        .fragment_capacity = parsed.value.fragment_capacity orelse base.fragment_capacity,
+        .arp_waiters_capacity = parsed.value.arp_waiters_capacity orelse base.arp_waiters_capacity,
+        .arp_capacity = parsed.value.arp_capacity orelse base.arp_capacity,
+        .nat_capacity = parsed.value.nat_capacity orelse base.nat_capacity,
+        .arp_ttl_seconds = parsed.value.arp_ttl_seconds orelse base.arp_ttl_seconds,
+        .arp_waiters_timeout_seconds = parsed.value.arp_waiters_timeout_seconds orelse base.arp_waiters_timeout_seconds,
+        .fragment_timeout_seconds = parsed.value.fragment_timeout_seconds orelse base.fragment_timeout_seconds,
+    };
+}
+
+test "default capacities fit a 4096-buffer RX ring" {
+    const cfg: Config = .{
+        .lan_rx_buffer_count = 4096,
+        .wan_rx_buffer_count = 4096,
+    };
+    try cfg.validate();
+}
+
+test "over-capacity table settings are rejected at startup" {
+    const cfg: Config = .{
+        .lan_rx_buffer_count = 4096,
+        .wan_rx_buffer_count = 4096,
+        .fragment_capacity = 256,
+        .arp_waiters_capacity = 256,
+    };
+    try std.testing.expectError(error.InsufficientLanRxBuffers, cfg.validate());
+}
+
+test "load reads JSON and keeps defaults for missing fields" {
+    const path = "zig-router-config-test.json";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = path,
+        .data = "{\"fragment_capacity\": 64, \"arp_ttl_seconds\": 60}",
+    });
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, path) catch {};
+
+    const base: Config = .{
+        .lan_rx_buffer_count = 4096,
+        .wan_rx_buffer_count = 4096,
+    };
+    const cfg = try load(std.testing.allocator, std.testing.io, path, base);
+    try std.testing.expectEqual(@as(u32, 64), cfg.fragment_capacity);
+    try std.testing.expectEqual(@as(u32, 60), cfg.arp_ttl_seconds);
+    try std.testing.expectEqual(base.arp_waiters_capacity, cfg.arp_waiters_capacity);
+}
