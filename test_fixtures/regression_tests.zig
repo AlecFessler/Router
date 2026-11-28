@@ -3449,6 +3449,39 @@ test "readiness from cold start negotiates WAN and LAN leases and resolves gatew
     _ = try Router.Protocols.Udp.parse(ip.get(.payload), ip);
 }
 
+test "a repeated ARP address conflict must not make the router relinquish its WAN lease" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try Harness.init(alloc, io, .{ .wan_lease = testWanLease(io) });
+    defer h.deinit();
+
+    const lease_ip = testWanLease(io).ip;
+    const attacker_mac: Mac = .{ 0x02, 0x66, 0x66, 0x66, 0x66, 0x66 };
+    for (0..2) |_| {
+        const arp = try Packets.arp(alloc, .{
+            .opcode = 1,
+            .sender_mac = attacker_mac,
+            .sender_ip = lease_ip,
+            .target_mac = .{0} ** 6,
+            .target_ip = lease_ip,
+        });
+        defer alloc.free(arp);
+        const frame = try Packets.eth(alloc, .{
+            .dst = RecordingNic.wan_mac,
+            .src = attacker_mac,
+            .ethertype = 0x0806,
+            .payload = arp,
+        });
+        defer alloc.free(frame);
+        try h.inject(.wan, frame);
+        _ = h.runAll(.wan);
+    }
+
+    // Defending the address is fine; giving up the lease on unauthenticated
+    // ARP lets any on-link attacker take the WAN down with two packets.
+    try std.testing.expect(State.wan_lease != null);
+}
+
 test "synthetic UDP encodes a computed zero checksum as all ones" {
     const ip = [_]u8{0} ** 4;
     const bytes = try Packets.udp(std.testing.allocator, ip, ip, .{

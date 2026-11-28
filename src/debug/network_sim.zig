@@ -879,14 +879,18 @@ pub const Peer = struct {
             _ = try self.expect(0, self.iface, try arp(alloc, if (outside) wan_mac else lan_mac, address, address, null));
             if (outside) {
                 try self.inject(claim);
-                _ = try self.dhcp(.decline, .{}, wan_mac, @splat(0));
-                if (State.wanLease() != null) return error.ConflictingWanLease;
+                try self.expectDrop();
+                if (State.wanLease() == null) return error.WanLeaseLostOnConflict;
             }
             return;
         }
         if (step == .restart or step == .after_expiry) {
             if (self.iface == .wan) {
                 if (step == .restart) {
+                    // A restart loses volatile lease state; do not rely on the
+                    // preceding ARP conflict having cleared it.
+                    Router.State.setWanLease(null);
+                    Router.State.wan_transaction = null;
                     try self.tickWan();
                     self.transaction_id = try self.dhcp(.discover, .{}, wan_mac, @splat(0));
                 }
