@@ -5,10 +5,13 @@ const ArpTable = Router.Tables.ArpTable.ArpTable;
 const ArpWaitersTable = Router.Tables.ArpWaitersTable.ArpWaitersTable;
 const DhcpTable = Router.Tables.DhcpTable.DhcpTable;
 const DHCPv4Lease = Router.Protocols.DHCPv4.DHCPv4Lease;
+const Echo = Router.Protocols.ICMPv4Messages.Echo;
 const Ethernet = Router.Protocols.Ethernet;
+const ICMPv4 = Router.Protocols.ICMPv4;
 const IFace = Router.Nic.Api.IFace;
 const IPv4 = Router.Protocols.IPv4.IPv4;
 const IPv4FragmentTable = Router.Tables.IPv4FragmentTable.IPv4FragmentTable;
+const IPv4Protocol = Router.Protocols.IPv4;
 const Mac = Router.Protocols.Ethernet.Mac;
 const NatTable = Router.Tables.NatTable.NatTable;
 const NatFilteringMode = Router.Tables.NatTable.NatTable.FilteringMode;
@@ -3520,6 +3523,7 @@ test "endpoint-dependent NAT must forward an echo reply for a low echo identifie
     const remote_ip: IPv4 = .{ 8, 8, 8, 8 };
 
     h.cacheArp(.wan, gateway_ip, gateway_mac);
+    h.cacheArp(.lan, echo_client_ip, echo_client_mac);
 
     // A low identifier is a common ping identifier. The port allocator must
     // choose a different outside identifier because <1024 is reserved.
@@ -3549,9 +3553,9 @@ test "endpoint-dependent NAT must forward an echo reply for a low echo identifie
     _ = h.runAll(.lan);
     try std.testing.expectEqual(@as(usize, 1), h.txCount());
 
-    const out_ip = try Router.Protocols.IPv4.parse((try Ethernet.parse(h.txAt(0).bytes)).get(.payload));
-    const out_icmp = try Router.Protocols.ICMPv4.parse(out_ip.get(.payload));
-    const out_echo = try Router.Protocols.ICMPv4Messages.Echo.parse(out_icmp);
+    const out_ip = try IPv4Protocol.parse((try Ethernet.parse(h.txAt(0).bytes)).get(.payload));
+    const out_icmp = try ICMPv4.parse(out_ip.get(.payload));
+    const out_echo = try Echo.parse(out_icmp);
     const outside_identifier = out_echo.get(.identifier);
     try std.testing.expect(outside_identifier != 1);
 
@@ -3585,4 +3589,15 @@ test "endpoint-dependent NAT must forward an echo reply for a low echo identifie
     _ = h.runAll(.wan);
 
     try std.testing.expectEqual(@as(usize, 2), h.txCount());
+    const delivered = h.txAt(1);
+    try std.testing.expectEqual(IFace.lan, delivered.iface);
+    const eth = try Ethernet.parse(delivered.bytes);
+    try std.testing.expectEqual(echo_client_mac, eth.get(.dst_mac));
+    const ip = try IPv4Protocol.parse(eth.get(.payload));
+    try std.testing.expectEqual(echo_client_ip, ip.get(.dst));
+    try std.testing.expectEqual(remote_ip, ip.get(.src));
+
+    const icmp = try ICMPv4.parse(ip.get(.payload));
+    try std.testing.expectEqual(.echo_reply, icmp.get(.message_type));
+    try std.testing.expectEqualSlices(u8, &request_body, icmp.get(.payload));
 }
