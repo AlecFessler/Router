@@ -5,7 +5,8 @@
 //! F/R/X/U/E/N: id:u64, size:u16, bytes (forward/reply/release/unhandled/error/NAT port).
 const std = @import("std");
 const Router = @import("router");
-const Runtime = @import("debug/runtime.zig");
+const Runtime = Router.Runtime;
+const Config = Router.Config.Config;
 
 const Mock = Router.Nic.Shadow.Mock;
 const IFace = Router.Nic.Api.IFace;
@@ -65,7 +66,11 @@ pub fn main(init: std.process.Init) !void {
     };
     defer mock.deinit();
     const nic = mock.api();
-    try Runtime.setup(init.gpa, init.io, nic, lan_ip, .{ 255, 255, 255, 0 });
+    const cfg: Config = .{
+        .lan_rx_buffer_count = Mock.lan_rx_buffer_count,
+        .wan_rx_buffer_count = Mock.wan_rx_buffer_count,
+    };
+    try Runtime.setup(cfg, init.gpa, init.io, nic, lan_ip, .{ 255, 255, 255, 0 });
     defer {
         mock.ending = true;
         Runtime.teardown(init.gpa, nic);

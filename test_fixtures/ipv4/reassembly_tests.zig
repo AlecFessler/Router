@@ -127,6 +127,105 @@ test "local echo drops a bad whole-message checksum after receiving all fragment
     try eq(1, h.errorCount());
 }
 
+test "fragmented ICMP errors survive NAT, LAN ARP resolution and egress fragmentation" {
+    for ([_][2]u8{ .{ 3, 4 }, .{ 11, 0 } }) |kind| {
+        var h = try f.warm();
+        defer h.deinit();
+
+        const udp = try f.P.udp(alloc, f.client, f.peer, .{ .payload = &([_]u8{0x5a} ** 1472) });
+        defer alloc.free(udp);
+        try f.send(&h, .lan, .{ .src = f.client, .dst = f.peer, .payload = udp });
+
+        const wan = try f.Eth.parse(h.txAt(0).bytes);
+        const info: [4]u8 = if (kind[0] == 3) .{ 0, 0, 5, 0 } else @splat(0);
+        const body = try std.mem.concat(alloc, u8, &.{ &info, wan.get(.payload) });
+        defer alloc.free(body);
+
+        const feedback = try f.P.icmp(alloc, .{
+            .message_type = kind[0],
+            .code = kind[1],
+            .body = body,
+        });
+        defer alloc.free(feedback);
+
+        h.nic.resetLogs();
+        Router.State.lan_arp_table.remove(f.client);
+        try sendFeedback(&h, feedback, false);
+
+        try eq(0, h.errorCount());
+        try eq(1, h.txCount());
+        const request = try f.Eth.parse(h.txAt(0).bytes);
+        try eq(f.client, (try Router.Protocols.Arp.parse(request.get(.payload))).get(.target_ip));
+
+        // Reuse the reassembly storage while the valid message waits for the ARP reply.
+        feedback[feedback.len - 1] ^= 1;
+        try sendFeedback(&h, feedback, true);
+        try eq(1, h.errorCount());
+        try eq(1, h.txCount());
+
+        const arp = try f.P.arp(alloc, .{
+            .opcode = 2,
+            .sender_ip = f.client,
+            .sender_mac = f.cm,
+            .target_ip = Router.State.lan_ip,
+            .target_mac = f.Nic.lan_mac,
+        });
+        defer alloc.free(arp);
+
+        const reply = try f.P.eth(alloc, .{
+            .src = f.cm,
+            .dst = f.Nic.lan_mac,
+            .ethertype = 0x0806,
+            .payload = arp,
+        });
+        defer alloc.free(reply);
+        try f.inject(&h, .lan, reply);
+
+        try eq(3, h.txCount());
+        const head = try f.emitted(&h, 1, .lan);
+        const tail = try f.emitted(&h, 2, .lan);
+        try eq(f.client, head.get(.dst));
+        try eq(f.client, tail.get(.dst));
+        try eq(@as(u8, 63), head.get(.ttl));
+        try eq(head.get(.ttl), tail.get(.ttl));
+
+        try eq(head.get(.identification), tail.get(.identification));
+        try eq(true, head.get(.more_fragments));
+        try eq(false, tail.get(.more_fragments));
+        try eq(@as(u13, 0), head.get(.fragment_offset));
+        try eq(head.get(.payload).len, @as(usize, tail.get(.fragment_offset)) * 8);
+        try std.testing.expect(head.get(.total_length) <= f.Eth.PAYLOAD_LEN_MAX and
+            tail.get(.total_length) <= f.Eth.PAYLOAD_LEN_MAX);
+
+        const joined = try std.mem.concat(alloc, u8, &.{ head.get(.payload), tail.get(.payload) });
+        defer alloc.free(joined);
+        const message = try Router.Protocols.ICMPv4.parse(joined);
+        try eq(kind[0], @intFromEnum(message.get(.message_type)));
+        try eq(kind[1], message.get(.code));
+        try bytesEqual(u8, body[0..4], message.get(.payload)[0..4]);
+
+        const quote = try f.IP.parse(message.get(.payload)[4..]);
+        try eq(f.client, quote.get(.src));
+        try eq(f.peer, quote.get(.dst));
+        try bytesEqual(u8, udp, quote.get(.payload));
+    }
+}
+
+fn sendFeedback(h: *f.H, message: []const u8, tail_first: bool) !void {
+    const before = h.txCount();
+    for ([_]bool{ tail_first, !tail_first }, 0..) |tail, i| {
+        try f.send(h, .wan, .{
+            .src = f.gateway,
+            .dst = f.public,
+            .protocol = 1,
+            .more_fragments = !tail,
+            .fragment_offset = if (tail) 800 / 8 else 0,
+            .payload = if (tail) message[800..] else message[0..800],
+        });
+        if (i == 0) try eq(before, h.txCount());
+    }
+}
+
 test "maximum IPv4 datagram reassembles without length wraparound" {
     var table = try Table.init(alloc, std.testing.io, 1, .fromSeconds(60));
     defer table.deinit(alloc);

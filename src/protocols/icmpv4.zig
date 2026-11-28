@@ -15,6 +15,7 @@ const IPv4PacketView = Router.Protocols.IPv4.IPv4PacketView;
 const IPv4Protocol = Router.Protocols.IPv4;
 const NatTable = Router.Tables.NatTable.NatTable;
 const NicApi = Router.Nic.Api.Api;
+const PacketBuffer = Router.PacketBuffer;
 const PcapParser = Router.TestFixtures.PcapParser;
 const TimeExceeded = Router.Protocols.ICMPv4Messages.TimeExceeded;
 const View = Router.Meta.View.View;
@@ -27,7 +28,6 @@ const parseQuoted = Router.Protocols.IPv4.parseQuoted;
 const updateChecksum = Router.Meta.Checksum.update;
 
 const nat_table = &Router.State.nat_table;
-const wan_lease = &Router.State.wan_lease;
 
 pub const MessageType = enum(u8) {
     echo_reply = 0,
@@ -68,7 +68,7 @@ pub fn parse(buffer: []const u8) !ICMPv4PacketView {
 }
 
 pub fn handle(
-    buffer: []u8,
+    buffer: PacketBuffer,
     device: NicApi,
     iface: IFace,
     views: *ViewStack,
@@ -76,6 +76,7 @@ pub fn handle(
     var view = try parse(views.getView(.ipv4).get(.payload));
     Cli.enter(.icmpv4, view);
     views.setView(.icmpv4, &view);
+
     const message_type = view.get(.message_type);
     switch (message_type) {
         .echo_reply, .echo_request => {
@@ -93,65 +94,78 @@ pub fn handle(
                 "ICMPv4: packet with type: {f} unhandled",
                 .{Format.enumLabel(message_type)},
             );
-            device.release(buffer);
+            buffer.release(device);
         },
     }
 }
 
 pub fn forwardQuotedError(
-    buffer: []u8,
+    buffer: PacketBuffer,
     device: NicApi,
     iface: IFace,
     views: *ViewStack,
     quoted_packet: []u8,
 ) !void {
     const outer = views.getView(.ipv4);
-    if (outer.get(.ttl) <= 1) return device.release(buffer);
+    if (outer.get(.ttl) <= 1) return buffer.release(device);
+    const lease = Router.State.wanLease() orelse return buffer.release(device);
 
-    const lease = wan_lease.* orelse return device.release(buffer);
     const icmp = views.getView(.icmpv4);
-
     var quote = try parseQuoted(quoted_packet);
     const payload = quote.get(.payload);
     const protocol = quote.get(.protocol);
 
     if (quote.get(.fragment_offset) != 0 or payload.len < 8)
-        return device.release(buffer);
-
-    const checksum_offset: usize = switch (protocol) {
-        .tcp => 16,
-        .udp => 6,
-        else => return device.release(buffer),
-    };
+        return buffer.release(device);
 
     var transport: QuotedTransportView = undefined;
     var reader: std.Io.Reader = .fixed(payload);
-    try transport.takeFields(.src_port, .dst_port, &reader);
-    if (payload.len >= checksum_offset + 2) {
-        try reader.discardAll(checksum_offset - 4);
+
+    if (protocol == .icmp) {
+        const expected: MessageType = if (iface == .wan) .echo_request else .echo_reply;
+        if (payload[0] != @intFromEnum(expected) or payload[1] != 0) return buffer.release(device);
+
+        try reader.discardAll(2);
         try transport.takeField(.checksum, &reader);
+
+        // An echo has one identifier for both NAT directions.
+        var identifier = reader;
+        try transport.takeField(.src_port, &identifier);
+        try transport.takeField(.dst_port, &reader);
     } else {
-        transport.set(.checksum, null);
+        const checksum_offset: usize = switch (protocol) {
+            .tcp => 16,
+            .udp => 6,
+            else => return buffer.release(device),
+        };
+
+        try transport.takeFields(.src_port, .dst_port, &reader);
+        if (payload.len >= checksum_offset + 2) {
+            try reader.discardAll(checksum_offset - 4);
+            try transport.takeField(.checksum, &reader);
+        } else {
+            transport.set(.checksum, null);
+        }
     }
 
     const egress, const next_hop = switch (iface) {
         .wan => wan: {
             if (!outer.fieldCmp(.dst, .{ .eq = lease.ip }) or
                 !quote.fieldCmp(.src, .{ .eq = lease.ip }))
-                return device.release(buffer);
+                return buffer.release(device);
 
             const inside, const mapping = nat_table.inboundEntry(.{
                 .protocol = protocol,
                 .ip = quote.get(.src),
                 .port = transport.get(.src_port),
-            }) orelse return device.release(buffer);
+            }) orelse return buffer.release(device);
 
             const quoted_peer: NatTable.Peer = .{
                 .ip = quote.get(.dst),
-                .port = transport.get(.dst_port),
+                .port = if (protocol == .icmp) inside.port else transport.get(.dst_port),
             };
             if (!inside.permitsReply(mapping, quoted_peer))
-                return device.release(buffer);
+                return buffer.release(device);
 
             rewriteQuotedEndpoint(&quote, &transport, .src, inside.ip, inside.port);
             if (inside.service_peer) |peer| {
@@ -159,31 +173,39 @@ pub fn forwardQuotedError(
                 if (outer.fieldCmp(.src, .{ .eq = peer.ip }))
                     outer.setUpdateChecksum(.src, Router.State.lan_ip, views);
             }
+
             outer.setUpdateChecksum(.dst, inside.ip, views);
             break :wan .{ IFace.lan, inside.ip };
         },
         .lan => lan: {
             const remote_ip = outer.get(.dst);
-            const local_dns = Dns.isLanEndpoint(.lan, remote_ip, transport.get(.src_port));
+            const local_dns = protocol != .icmp and Dns.isLanEndpoint(.lan, remote_ip, transport.get(.src_port));
             if ((!local_dns and classifyDestination(remote_ip) != .wan) or
                 !quote.fieldCmp(.src, .{ .eq = remote_ip }))
-                return device.release(buffer);
+                return buffer.release(device);
 
             if (!quote.fieldCmp(.dst, .{ .eq = outer.get(.src) }))
-                return device.release(buffer);
+                return buffer.release(device);
 
-            const public_ip, const public_port = nat_table.outboundLookup(.{
+            const key: NatTable.Key = .{
                 .protocol = protocol,
                 .ip = quote.get(.dst),
                 .port = transport.get(.dst_port),
                 .service_peer = if (local_dns) Dns.upstream else null,
-            }, lease.ip) orelse return device.release(buffer);
+            };
+
+            const public_ip, const public_port = if (protocol == .icmp) echo: {
+                const mapping = nat_table.outboundEntry(key, lease.ip) orelse return buffer.release(device);
+                if (!key.permitsReply(mapping, .{ .ip = remote_ip, .port = key.port })) return buffer.release(device);
+                break :echo NatTable.IpPort{ mapping.outside.ip, mapping.outside.port };
+            } else nat_table.outboundLookup(key, lease.ip) orelse return buffer.release(device);
 
             rewriteQuotedEndpoint(&quote, &transport, .dst, public_ip, public_port);
             if (local_dns) {
                 rewriteQuotedEndpoint(&quote, &transport, .src, Dns.upstream.ip, Dns.port);
                 outer.setUpdateChecksum(.dst, Dns.upstream.ip, views);
             }
+
             outer.setUpdateChecksum(.src, public_ip, views);
             break :lan .{ IFace.wan, lease.router };
         },
@@ -222,6 +244,10 @@ fn rewriteQuotedEndpoint(
 
     const is_udp = quote.get(.protocol) == .udp;
     const old_checksum = transport.get(.checksum) orelse return;
+    if (quote.get(.protocol) == .icmp) {
+        transport.set(.checksum, updateChecksum(old_checksum, old_port, port, 1));
+        return;
+    }
     if (is_udp and old_checksum == 0) return;
 
     const updated = updateChecksum(
