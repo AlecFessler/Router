@@ -57,13 +57,22 @@ pub const ReassemblyTable = struct {
 
         const now = std.Io.Timestamp.now(self.io, .boot);
         var oldest: ?*Entry = null;
+        var oldest_tail: ?*Entry = null;
         const entry = for (self.entries) |*candidate| {
             if (candidate.deadline.toNanoseconds() > now.toNanoseconds() and std.meta.eql(candidate.key, key) and
                 Ethernet.sameVlan(candidate.frame(0)[12 .. candidate.ethernet_len - 2], tags)) break candidate;
             if (oldest == null or candidate.deadline.toNanoseconds() < oldest.?.deadline.toNanoseconds())
                 oldest = candidate;
+            // A tail with no first fragment is cheap to discard; prefer it over
+            // evicting a live reassembly that already has its first fragment.
+            if (candidate.ip_header_len == 0 and
+                (oldest_tail == null or candidate.deadline.toNanoseconds() < oldest_tail.?.deadline.toNanoseconds()))
+                oldest_tail = candidate;
         } else blk: {
-            const slot = oldest orelse return error.ReassemblyTableFull;
+            var slot = oldest orelse return error.ReassemblyTableFull;
+            if (slot.deadline.toNanoseconds() > now.toNanoseconds()) {
+                if (oldest_tail) |tail| slot = tail;
+            }
             slot.* = .{ .key = key, .deadline = now.addDuration(self.timeout), .ethernet_len = ethernet_len };
             @memcpy(slot.frame(0), frame[0..ethernet_len]);
             break :blk slot;
