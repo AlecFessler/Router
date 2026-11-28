@@ -12,6 +12,7 @@ const IFace = Router.Nic.Api.IFace;
 const IPv4PacketView = Router.Protocols.IPv4.IPv4PacketView;
 const IPv4Protocol = Router.Protocols.IPv4;
 const NicApi = Router.Nic.Api.Api;
+const PacketBuffer = Router.PacketBuffer;
 const PcapParser = Router.TestFixtures.PcapParser;
 const TestUtils = Router.TestFixtures.Utils;
 const View = Router.Meta.View.View;
@@ -53,7 +54,7 @@ pub fn parse(icmpv4_view: ICMPv4PacketView) !TimeExceededMsgView {
 }
 
 pub fn handle(
-    buffer: []u8,
+    buffer: PacketBuffer,
     device: NicApi,
     iface: IFace,
     views: *ViewStack,
@@ -72,7 +73,7 @@ pub fn handle(
 }
 
 pub fn sendTtlExceeded(
-    buffer: []u8,
+    buffer: PacketBuffer,
     device: NicApi,
     iface: IFace,
     views: *ViewStack,
@@ -85,11 +86,11 @@ pub fn sendTtlExceeded(
     if (ethernet.get(.dst_mac)[0] & 1 != 0 or sender_mac[0] & 1 != 0 or
         sender_ip[0] == 0 or sender_ip[0] == 127 or sender_ip[0] >= 224 or
         classifyDestination(sender_ip) == .broadcast)
-        return device.release(buffer);
+        return buffer.release(device);
 
     const reply_ip = switch (iface) {
         .lan => lan_ip.*,
-        .wan => (wan_lease.* orelse return device.release(buffer)).ip,
+        .wan => (wan_lease.* orelse return buffer.release(device)).ip,
     };
     const quote_len = @min(ip.get(.total_length), MAX_QUOTE_LEN);
     const quote = ethernet.get(.payload)[0..quote_len];
@@ -155,7 +156,7 @@ pub fn sendTtlExceeded(
     icmp.set(.checksum, icmp_checksum.finish());
 
     device.transmit(tx_buffer[0..writer.end]);
-    device.release(buffer);
+    buffer.release(device);
 }
 
 test "parse() on synthetic captured frames matches Wireshark's fields" {
