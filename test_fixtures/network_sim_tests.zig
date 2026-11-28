@@ -107,6 +107,20 @@ test "UDP media from alternate ports and participants follows the configured NAT
     }
 }
 
+test "delayed STUN replies from fourteen servers reach one UDP socket under restricted filtering" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const base = threaded.io();
+    var clock = Router.Debug.SimulationClock.vtable(base);
+    const io: std.Io = .{ .vtable = &clock, .userdata = base.userdata };
+    var mock = Router.Nic.Simulation.Mock{ .io = io, .alloc = std.testing.allocator };
+
+    // Seed 30 selects fourteen servers on the first discovery.
+    for ([_]Simulation.FilteringMode{ .address_restricted, .endpoint_dependent }) |mode| {
+        try Simulation.run(io, &mock, 30, 128, .{ .conversations = &.{.stun_discovery}, .filtering_mode = mode }, null, .{});
+    }
+}
+
 test "peer state gates DHCP, ARP, forwarding and upstream replies" {
     const scenarios = Simulation.Scenarios;
     var client: scenarios.Client = .{};

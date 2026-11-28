@@ -73,7 +73,7 @@ pub const NatTable = struct {
         port: u16,
     };
 
-    const MAX_PEERS = 4;
+    pub const MAX_PEERS = 32;
     const empty_peer: Peer = .{ .ip = .{ 0, 0, 0, 0 }, .port = 0 };
 
     pub const Entry = struct {
@@ -81,7 +81,7 @@ pub const NatTable = struct {
         generation: u64,
         deadline: std.Io.Timestamp,
         port_allocator: *PortAllocator,
-        peers: [MAX_PEERS]Peer = .{ empty_peer, empty_peer, empty_peer, empty_peer },
+        peers: [MAX_PEERS]Peer = @splat(empty_peer),
         peer_count: u8 = 0,
 
         pub fn acceptsPeer(self: Entry, peer: Peer) bool {

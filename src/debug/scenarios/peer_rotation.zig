@@ -4,9 +4,10 @@ const Sim = @import("../network_sim.zig");
 const Nat = Router.Tables.NatTable.NatTable;
 const State = Router.State;
 pub const Steps = enum { contact, reply };
+const max_contacts = Nat.MAX_PEERS + 4;
 
-jobs: [10]Sim.Job = undefined,
-peers: [4]Nat.Peer = undefined,
+jobs: [max_contacts + 2]Sim.Job = undefined,
+peers: [Nat.MAX_PEERS]Nat.Peer = undefined,
 len: usize = 0,
 generation: u64 = 0,
 deadline: std.Io.Timestamp = .zero,
@@ -37,13 +38,14 @@ pub fn exchange(self: *Sim.Peer, scratch: *std.heap.FixedBufferAllocator, episod
     const alloc = scratch.allocator();
     var prng = std.Random.DefaultPrng.init(network.seed +% episode);
     const random = prng.random();
-    const distinct = random.intRangeAtMost(usize, 5, 8);
+    const distinct = random.intRangeAtMost(usize, Nat.MAX_PEERS + 1, max_contacts);
     if (self.iface == .lan) {
         const host = random.int(u4);
         const port: u16 = @intCast(40000 + episode);
         const public_port = network.reservePort(.udp, port);
         sequence.len = 0;
-        var addresses = [_]u8{ 41, 42, 43, 44, 45, 46, 47, 48 };
+        var addresses: [max_contacts]u8 = undefined;
+        for (&addresses, 41..) |*address, octet| address.* = @intCast(octet);
         random.shuffle(u8, &addresses);
         sequence.generation = network.newConversationBinding();
         sequence.deadline = std.Io.Timestamp.now(network.io, .boot).addDuration(.fromSeconds(300));
@@ -62,7 +64,7 @@ pub fn exchange(self: *Sim.Peer, scratch: *std.heap.FixedBufferAllocator, episod
                 if (std.meta.eql(known.ip, job.remote)) break;
             } else {
                 if (sequence.len == sequence.peers.len) {
-                    std.mem.copyForwards(Nat.Peer, sequence.peers[0..3], sequence.peers[1..4]);
+                    std.mem.copyForwards(Nat.Peer, sequence.peers[0 .. sequence.len - 1], sequence.peers[1..]);
                     sequence.len -= 1;
                 }
                 sequence.peers[sequence.len] = .{ .ip = job.remote, .port = job.service() };
@@ -71,7 +73,7 @@ pub fn exchange(self: *Sim.Peer, scratch: *std.heap.FixedBufferAllocator, episod
             try sequence.check(job.*);
         }
     } else {
-        var indices: [10]usize = undefined;
+        var indices: [max_contacts + 2]usize = undefined;
         const order = indices[0 .. distinct + 2];
         for (order, 0..) |*index, i| index.* = i;
         random.shuffle(usize, order);
