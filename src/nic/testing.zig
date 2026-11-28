@@ -9,6 +9,9 @@ const PcapParser = Router.TestFixtures.PcapParser;
 const ParsedPCAP = Router.TestFixtures.PcapParser.ParsedPCAP;
 
 pub const Mock = struct {
+    pub const lan_rx_buffer_count: usize = 4096;
+    pub const wan_rx_buffer_count: usize = 4096;
+
     const MAX_PACKET_SIZE = 16384;
 
     const Origin = enum { rx_lan, rx_wan, tx_lan, tx_wan };

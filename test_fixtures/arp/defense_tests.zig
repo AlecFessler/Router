@@ -62,7 +62,7 @@ test "LAN keeps its address and defends again after ten quiet seconds" {
     try eq(0, h.errorCount());
 }
 
-test "WAN defends once, declines a persistent conflict and rediscovers on the next tick" {
+test "WAN defends once and keeps its lease through persistent conflict" {
     var vtable: std.Io.VTable = undefined;
     const io = Clock.io(&vtable);
     var lease = f.activeLease();
@@ -82,33 +82,22 @@ test "WAN defends once, declines a persistent conflict and rediscovers on the ne
     const xid = (try f.message(&h, .wan, .request)).get(.xid);
     try f.server(&h, xid, 5);
     try eq(null, State.wan_transaction);
+
+    // A second conflict inside the defense interval is ignored. It must not
+    // clear the lease on unauthenticated ARP alone.
     h.nic.resetLogs();
     Clock.seconds += 9;
     try f.arpFrame(&h, .wan, vlan, claim);
-    try eq(1, h.txCount());
-    const decline = try f.message(&h, .wan, .decline);
-    try eq(lease.ip, try f.option(decline, .requested_ip_address));
-    try eq(lease.server_id, try f.option(decline, .server_id));
-    try eq([_]u8{0} ** 4, decline.get(.client_ip));
-    const ip = try f.emitted(&h, 0, .wan);
-    try eq([_]u8{0} ** 4, ip.get(.src));
-    try eq([_]u8{255} ** 4, ip.get(.dst));
-    try eq(null, State.wan_lease);
+    try eq(0, h.txCount());
+    try eq(lease.ip, State.wan_lease.?.ip);
+    try eq(null, State.wan_transaction);
 
+    // After the interval, defend again; still keep the lease.
+    Clock.seconds += 10;
     try f.arpFrame(&h, .wan, vlan, claim);
-    try f.server(&h, xid, 5);
-    try eq(null, State.wan_lease);
     try eq(1, h.txCount());
-    try f.D.tickWan(io, h.nic.api());
-    const discover = try f.message(&h, .wan, .discover);
-    try eq(2, h.txCount());
-    const new_xid = discover.get(.xid);
-    try f.D.tickWan(io, h.nic.api());
-    try eq(2, h.txCount());
-    try f.server(&h, new_xid, 2);
-    try f.D.tickWan(io, h.nic.api());
-    _ = try f.message(&h, .wan, .request);
-    try f.server(&h, new_xid, 5);
-    try eq(f.public, State.wan_lease.?.ip);
+    try expectAnnouncement(&h, .wan, lease.ip);
+    try eq(lease.ip, State.wan_lease.?.ip);
+    try eq(null, State.wan_transaction);
     try eq(0, h.errorCount());
 }

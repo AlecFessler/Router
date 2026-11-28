@@ -58,7 +58,7 @@ pub const IPv4FragmentTable = struct {
     capacity: u32,
     timeout: std.Io.Duration,
     next_identification: u16 = 0,
-    id_reuse_after: std.Io.Timestamp = .zero,
+    used_identifications: std.StaticBitSet(1 << 16) = .initEmpty(),
     table: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
 
     pub fn init(
@@ -122,7 +122,10 @@ pub const IPv4FragmentTable = struct {
             .resolved => .{},
         };
 
+        if (entry.state == .resolved and entry.state.resolved.identification != translation.identification)
+            self.used_identifications.unset(entry.state.resolved.identification);
         entry.state = .{ .resolved = translation };
+        self.used_identifications.set(translation.identification);
         return batch;
     }
 
@@ -137,21 +140,26 @@ pub const IPv4FragmentTable = struct {
         };
     }
 
+    /// Return an identification not used by any resolved translation. The ID is
+    /// marked in `resolve()` so a failed resolve does not leak it.
     pub fn allocateIdentification(self: *IPv4FragmentTable) !u16 {
-        const now = std.Io.Timestamp.now(self.io, .boot);
-        const identification = self.next_identification;
-        if (identification == 0 and self.id_reuse_after.durationTo(now).toNanoseconds() < 0) {
-            return error.FragmentIdentificationExhausted;
+        var candidate = self.next_identification;
+        for (0..1 << 16) |_| {
+            if (!self.used_identifications.isSet(candidate)) {
+                self.next_identification = candidate +% 1;
+                return candidate;
+            }
+            candidate +%= 1;
         }
-
-        self.next_identification +%= 1;
-        if (self.next_identification == 0) self.id_reuse_after = now.addDuration(self.timeout);
-        return identification;
+        return error.FragmentIdentificationExhausted;
     }
 
     pub fn removeEntry(self: *IPv4FragmentTable, key: Key, device: NicApi) void {
         const entry = self.table.get(key) orelse return;
-        if (entry.state == .waiting) entry.state.waiting.release(device);
+        switch (entry.state) {
+            .waiting => |batch| batch.release(device),
+            .resolved => |translation| self.used_identifications.unset(translation.identification),
+        }
         _ = self.table.remove(key);
     }
 
@@ -162,7 +170,10 @@ pub const IPv4FragmentTable = struct {
             const entry = item.value_ptr;
             if (entry.deadline.durationTo(now).toNanoseconds() < 0) continue;
 
-            if (entry.state == .waiting) entry.state.waiting.release(device);
+            switch (entry.state) {
+                .waiting => |batch| batch.release(device),
+                .resolved => |translation| self.used_identifications.unset(translation.identification),
+            }
             self.table.removeByPtr(item.key_ptr);
         }
 
