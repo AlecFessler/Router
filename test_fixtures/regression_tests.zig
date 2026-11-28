@@ -5,10 +5,13 @@ const ArpTable = Router.Tables.ArpTable.ArpTable;
 const ArpWaitersTable = Router.Tables.ArpWaitersTable.ArpWaitersTable;
 const DhcpTable = Router.Tables.DhcpTable.DhcpTable;
 const DHCPv4Lease = Router.Protocols.DHCPv4.DHCPv4Lease;
+const Echo = Router.Protocols.ICMPv4Messages.Echo;
 const Ethernet = Router.Protocols.Ethernet;
+const ICMPv4 = Router.Protocols.ICMPv4;
 const IFace = Router.Nic.Api.IFace;
 const IPv4 = Router.Protocols.IPv4.IPv4;
 const IPv4FragmentTable = Router.Tables.IPv4FragmentTable.IPv4FragmentTable;
+const IPv4Protocol = Router.Protocols.IPv4;
 const Mac = Router.Protocols.Ethernet.Mac;
 const NatTable = Router.Tables.NatTable.NatTable;
 const NatFilteringMode = Router.Tables.NatTable.NatTable.FilteringMode;
@@ -225,6 +228,7 @@ pub const Harness = struct {
         };
         errdefer self.deinit();
 
+        State.io = io;
         State.lan_ip = options.lan_ip;
         State.lan_subnet_mask = options.lan_subnet_mask;
         State.wan_lease = options.wan_lease;
@@ -338,7 +342,7 @@ pub const Harness = struct {
     pub fn runOne(self: *Harness, iface: IFace) bool {
         const packet = self.nic.api().receive(iface) orelse return false;
         var views: ViewStack = .{};
-        Ethernet.handle(packet, self.nic.api(), iface, &views) catch {
+        Ethernet.handle(.{ .nic = packet }, self.nic.api(), iface, &views) catch {
             // Mirror the production loop: the caller owns the RX buffer when
             // the handler returns an error.
             self.nic.api().release(packet);
@@ -650,8 +654,10 @@ pub const Packets = struct {
         try appendU16(&list, alloc, 0); // checksum placeholder
         try appendBytes(&list, alloc, opts.payload);
 
-        const checksum = opts.checksum orelse
-            transportChecksum(src, dst, 17, length, list.items);
+        const checksum = opts.checksum orelse value: {
+            const sum = transportChecksum(src, dst, 17, length, list.items);
+            break :value if (sum == 0) 0xffff else sum;
+        };
         writeU16At(list.items, 6, checksum);
         return list.toOwnedSlice(alloc);
     }
@@ -922,6 +928,7 @@ pub const DhcpClient = struct {
         vlan_tags: []const Packets.VlanTag = &.{},
         xid: u32 = 0x1122_3344,
         ciaddr: IPv4 = .{ 0, 0, 0, 0 },
+        requested_options: []const u8 = &.{},
         client_id: ?[]const u8 = null,
         requested_ip: ?IPv4 = null,
         server_id: ?IPv4 = null,
@@ -981,6 +988,7 @@ pub const DhcpClient = struct {
         if (opts.client_id) |id| try option(&list, alloc, 61, id);
         if (opts.requested_ip) |ip| try option(&list, alloc, 50, &ip);
         if (opts.server_id) |ip| try option(&list, alloc, 54, &ip);
+        if (opts.requested_options.len > 0) try option(&list, alloc, 55, opts.requested_options);
         try list.append(alloc, 255); // end
 
         return list.toOwnedSlice(alloc);
@@ -3443,6 +3451,249 @@ test "readiness from cold start negotiates WAN and LAN leases and resolves gatew
     try std.testing.expectEqual(outside, ip.get(.src));
     try std.testing.expectEqual(peer, ip.get(.dst));
     _ = try Router.Protocols.Udp.parse(ip.get(.payload), ip);
+}
+
+test "unhandled packet logging must be rate limited" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const Unhandled = Router.Debug.Unhandled;
+    State.io = io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(path);
+
+    var sink = try Unhandled.Sink.open(io, path);
+    const previous = Unhandled.sink;
+    Unhandled.sink = &sink;
+    defer Unhandled.sink = previous;
+
+    for (0..50) |_| Unhandled.report(.wan, "flood", .{});
+    sink.close();
+
+    const contents = try tmp.dir.readFileAlloc(io, "unhandled.log", alloc, .limited(1 << 20));
+    defer alloc.free(contents);
+
+    var lines: usize = 0;
+    for (contents) |byte| {
+        if (byte == '\n') lines += 1;
+    }
+    try std.testing.expect(lines <= 5);
+}
+
+test "DHCP client must reject unusable lease masks and gateways" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, std.testing.io, .{});
+    defer h.deinit();
+
+    // Positive control: a normal /24 lease with a unicast gateway is accepted.
+    try runWanDhcpHandshake(
+        &h,
+        alloc,
+        .{ 203, 0, 113, 50 },
+        .{ 203, 0, 113, 1 },
+        .{ 255, 255, 255, 0 },
+        .{ 203, 0, 113, 1 },
+        3600,
+    );
+    try std.testing.expect(State.wan_lease != null);
+
+    const cases = [_]struct {
+        offered: IPv4,
+        server: IPv4,
+        mask: IPv4,
+        gateway: IPv4,
+    }{
+        // A zero mask makes every address "on-link" for ARP and next-hop logic.
+        .{
+            .offered = .{ 203, 0, 113, 50 },
+            .server = .{ 203, 0, 113, 1 },
+            .mask = .{ 0, 0, 0, 0 },
+            .gateway = .{ 203, 0, 113, 255 },
+        },
+        // The gateway is the subnet broadcast address.
+        .{
+            .offered = .{ 203, 0, 113, 50 },
+            .server = .{ 203, 0, 113, 1 },
+            .mask = .{ 255, 255, 255, 0 },
+            .gateway = .{ 203, 0, 113, 255 },
+        },
+        // The offered address collides with the router's LAN address.
+        .{
+            .offered = .{ 192, 168, 86, 1 },
+            .server = .{ 203, 0, 113, 1 },
+            .mask = .{ 255, 255, 255, 0 },
+            .gateway = .{ 192, 168, 86, 1 },
+        },
+    };
+
+    for (cases) |case| {
+        h.setWanLease(null);
+        State.wan_transaction = null;
+        h.nic.resetLogs();
+        try runWanDhcpHandshake(
+            &h,
+            alloc,
+            case.offered,
+            case.server,
+            case.mask,
+            case.gateway,
+            3600,
+        );
+        try std.testing.expectEqual(@as(?DHCPv4Lease, null), State.wan_lease);
+    }
+}
+
+test "fragment identification allocation must not fail globally after one 16-bit wrap" {
+    const alloc = std.testing.allocator;
+    var table = try IPv4FragmentTable.init(alloc, std.testing.io, 4, .fromSeconds(30));
+    defer table.table.deinit(alloc);
+
+    for (0..65536) |_| _ = try table.allocateIdentification();
+
+    // Wrapping one 16-bit counter must not make every new fragmented flow fail
+    // until the timeout; the allocator needs a per-flow/reuse strategy.
+    _ = table.allocateIdentification() catch return error.TestUnexpectedResult;
+}
+
+test "a repeated ARP address conflict must not make the router relinquish its WAN lease" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var h = try Harness.init(alloc, io, .{ .wan_lease = testWanLease(io) });
+    defer h.deinit();
+
+    const lease_ip = testWanLease(io).ip;
+    const attacker_mac: Mac = .{ 0x02, 0x66, 0x66, 0x66, 0x66, 0x66 };
+    for (0..2) |_| {
+        const arp = try Packets.arp(alloc, .{
+            .opcode = 1,
+            .sender_mac = attacker_mac,
+            .sender_ip = lease_ip,
+            .target_mac = .{0} ** 6,
+            .target_ip = lease_ip,
+        });
+        defer alloc.free(arp);
+        const frame = try Packets.eth(alloc, .{
+            .dst = RecordingNic.wan_mac,
+            .src = attacker_mac,
+            .ethertype = 0x0806,
+            .payload = arp,
+        });
+        defer alloc.free(frame);
+        try h.inject(.wan, frame);
+        _ = h.runAll(.wan);
+    }
+
+    // Defending the address is fine; giving up the lease on unauthenticated
+    // ARP lets any on-link attacker take the WAN down with two packets.
+    try std.testing.expect(State.wan_lease != null);
+}
+
+test "synthetic UDP encodes a computed zero checksum as all ones" {
+    const ip = [_]u8{0} ** 4;
+    const bytes = try Packets.udp(std.testing.allocator, ip, ip, .{
+        .src_port = 1,
+        .dst_port = 1,
+        .payload = &.{ 0xff, 0xd8 },
+    });
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqual(@as(u16, 0xffff), std.mem.readInt(u16, bytes[6..8], .big));
+}
+
+test "endpoint-dependent NAT must forward an echo reply for a low echo identifier" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, std.testing.io, .{
+        .wan_lease = testWanLease(std.testing.io),
+        .nat_filtering_mode = .endpoint_dependent,
+    });
+    defer h.deinit();
+
+    const lease_ip: IPv4 = .{ 203, 0, 113, 50 };
+    const gateway_ip: IPv4 = .{ 203, 0, 113, 1 };
+    const echo_client_ip: IPv4 = .{ 192, 168, 86, 42 };
+    const echo_client_mac: Mac = .{ 0x02, 0xaa, 0x00, 0x00, 0x00, 0x01 };
+    const remote_ip: IPv4 = .{ 8, 8, 8, 8 };
+
+    h.cacheArp(.wan, gateway_ip, gateway_mac);
+    h.cacheArp(.lan, echo_client_ip, echo_client_mac);
+
+    // A low identifier is a common ping identifier. The port allocator must
+    // choose a different outside identifier because <1024 is reserved.
+    var request_body = [_]u8{ 0, 1, 0, 1 } ++ [_]u8{'a'} ** 8;
+    const request_icmp = try Packets.icmp(alloc, .{
+        .message_type = 8,
+        .code = 0,
+        .body = &request_body,
+    });
+    defer alloc.free(request_icmp);
+    const request_ip = try Packets.ipv4(alloc, .{
+        .src = echo_client_ip,
+        .dst = remote_ip,
+        .protocol = 1,
+        .dont_fragment = true,
+        .payload = request_icmp,
+    });
+    defer alloc.free(request_ip);
+    const request_frame = try Packets.eth(alloc, .{
+        .dst = RecordingNic.lan_mac,
+        .src = echo_client_mac,
+        .ethertype = 0x0800,
+        .payload = request_ip,
+    });
+    defer alloc.free(request_frame);
+    try h.inject(.lan, request_frame);
+    _ = h.runAll(.lan);
+    try std.testing.expectEqual(@as(usize, 1), h.txCount());
+
+    const out_ip = try IPv4Protocol.parse((try Ethernet.parse(h.txAt(0).bytes)).get(.payload));
+    const out_icmp = try ICMPv4.parse(out_ip.get(.payload));
+    const out_echo = try Echo.parse(out_icmp);
+    const outside_identifier = out_echo.get(.identifier);
+    try std.testing.expect(outside_identifier != 1);
+
+    var reply_body = [_]u8{ 0, 0, 0, 0 } ++ [_]u8{'a'} ** 8;
+    reply_body[0] = @intCast(outside_identifier >> 8);
+    reply_body[1] = @intCast(outside_identifier & 0xff);
+    reply_body[2] = 0;
+    reply_body[3] = 1;
+    const reply_icmp = try Packets.icmp(alloc, .{
+        .message_type = 0,
+        .code = 0,
+        .body = &reply_body,
+    });
+    defer alloc.free(reply_icmp);
+    const reply_ip = try Packets.ipv4(alloc, .{
+        .src = remote_ip,
+        .dst = lease_ip,
+        .protocol = 1,
+        .dont_fragment = true,
+        .payload = reply_icmp,
+    });
+    defer alloc.free(reply_ip);
+    const reply_frame = try Packets.eth(alloc, .{
+        .dst = RecordingNic.wan_mac,
+        .src = gateway_mac,
+        .ethertype = 0x0800,
+        .payload = reply_ip,
+    });
+    defer alloc.free(reply_frame);
+    try h.inject(.wan, reply_frame);
+    _ = h.runAll(.wan);
+
+    try std.testing.expectEqual(@as(usize, 2), h.txCount());
+    const delivered = h.txAt(1);
+    try std.testing.expectEqual(IFace.lan, delivered.iface);
+    const eth = try Ethernet.parse(delivered.bytes);
+    try std.testing.expectEqual(echo_client_mac, eth.get(.dst_mac));
+    const ip = try IPv4Protocol.parse(eth.get(.payload));
+    try std.testing.expectEqual(echo_client_ip, ip.get(.dst));
+    try std.testing.expectEqual(remote_ip, ip.get(.src));
+
+    const icmp = try ICMPv4.parse(ip.get(.payload));
+    try std.testing.expectEqual(.echo_reply, icmp.get(.message_type));
+    try std.testing.expectEqualSlices(u8, &request_body, icmp.get(.payload));
 }
 
 test "a fragmented echo must not be evicted by unrelated fragment keys from one sender" {

@@ -1,7 +1,9 @@
 //! LAN DNS forwarding. The upstream resolver handles the DNS message and TCP stream.
 const std = @import("std");
 const Router = @import("router");
+
 const IP = Router.Protocols.IPv4;
+const PacketBuffer = Router.PacketBuffer;
 
 pub const port = 53;
 pub const resolvers = [2]IP.IPv4{
@@ -23,13 +25,14 @@ pub fn isLanEndpoint(
 }
 
 pub fn handle(
-    buffer: []u8,
+    buffer: PacketBuffer,
     device: Router.Nic.Api.Api,
     views: *Router.Protocols.ViewStack,
     transport: anytype,
     allocator: *Router.Tables.NatTable.PortAllocator,
     timeout: std.Io.Duration,
 ) !void {
+    Router.Debug.Cli.enter(.dns, transport.*);
     return IP.forwardNat(
         buffer,
         device,

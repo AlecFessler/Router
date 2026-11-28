@@ -10,6 +10,9 @@ const Log = Router.Debug.Unhandled;
 const max_frame = 16384;
 
 pub const Mock = struct {
+    pub const lan_rx_buffer_count: usize = 4096;
+    pub const wan_rx_buffer_count: usize = 4096;
+
     const Buffer = struct {
         bytes: *[max_frame]u8,
         iface: IFace,
@@ -127,7 +130,7 @@ pub const Mock = struct {
         defer Log.packet_id = null;
         const nic = self.api();
         var views: Router.Protocols.ViewStack = .{};
-        Ethernet.handle(nic.receive(iface).?, nic, iface, &views) catch |err| {
+        Ethernet.handle(.{ .nic = nic.receive(iface).? }, nic, iface, &views) catch |err| {
             self.emit('E', id, @errorName(err));
             nic.release(buffer);
         };

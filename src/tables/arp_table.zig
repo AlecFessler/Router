@@ -9,11 +9,13 @@ pub const ArpTable = struct {
         ip: IPv4,
         mac: Mac,
         timestamp: std.Io.Timestamp,
+        needs_confirmation: bool = false,
     };
 
     pub const Table = std.MultiArrayList(Entry);
 
     io: std.Io,
+    mutex: std.Io.Mutex = .init,
     table: Table,
     ttl: std.Io.Duration,
     defend_after: std.Io.Timestamp = .zero,
@@ -56,6 +58,17 @@ pub const ArpTable = struct {
     }
 
     pub fn lookup(self: *ArpTable, ip: IPv4) ?Mac {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.lookupLocked(ip);
+    }
+
+    pub fn lookupLocked(self: *ArpTable, ip: IPv4) ?Mac {
+        const entry = self.entryLocked(ip) orelse return null;
+        return if (entry.needs_confirmation) null else entry.mac;
+    }
+
+    pub fn entryLocked(self: *ArpTable, ip: IPv4) ?Entry {
         const index = self.indexOfValue(.ip, ip) orelse return null;
         const timestamp = self.table.items(.timestamp)[index];
         const age = timestamp.untilNow(self.io, .boot);
@@ -64,14 +77,22 @@ pub const ArpTable = struct {
             self.table.swapRemove(index);
             return null;
         }
-        return self.table.items(.mac)[index];
+        return self.table.get(index);
     }
 
     pub fn remove(self: *ArpTable, ip: IPv4) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         if (self.indexOfValue(.ip, ip)) |index| self.table.swapRemove(index);
     }
 
     pub fn cache(self: *ArpTable, ip: IPv4, mac: Mac) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.cacheLocked(ip, mac);
+    }
+
+    pub fn cacheLocked(self: *ArpTable, ip: IPv4, mac: Mac) void {
         const entry: Entry = .{
             .ip = ip,
             .mac = mac,
