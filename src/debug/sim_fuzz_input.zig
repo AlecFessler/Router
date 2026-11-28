@@ -63,7 +63,7 @@ fn weighted(smith: *std.testing.Smith, comptime catalog: anytype, profile: Simul
     var weights: [std.meta.fields(Tag).len]std.testing.Smith.Weight = undefined;
     var n: usize = 0;
     inline for (comptime std.meta.tags(Tag)) |scenario| {
-        if (comptime @field(catalog, @tagName(scenario)).weight != null) {
+        if (comptime Simulation.Scenarios.enabled(scenario) and @field(catalog, @tagName(scenario)).weight != null) {
             const weight = @field(profile, @tagName(scenario));
             if (weight != 0) {
                 weights[n] = .value(u8, @intFromEnum(scenario), weight);

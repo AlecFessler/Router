@@ -145,7 +145,7 @@ test "weight selection skips zero-weight scenarios and validates each independen
     var rng = std.Random.DefaultPrng.init(5);
     for (0..50) |_| {
         try std.testing.expectEqual(scenarios.ClientScenario.udp, scenarios.choose(client.available(.bound, true, true), weights, rng.random()));
-        try std.testing.expectEqual(scenarios.Conversation.peer_rotation, scenarios.chooseConversation(.bound, weights, rng.random()));
+        try std.testing.expectEqual(scenarios.Conversation.peer_rotation, scenarios.chooseConversation(.bound, null, weights, rng.random()));
     }
     weights.udp = 0;
     try std.testing.expectError(error.EmptyScenarioWeights, scenarios.validate(weights));
@@ -156,6 +156,36 @@ test "weight selection skips zero-weight scenarios and validates each independen
     weights.wan_fragmented_echo = 0;
     weights.wan_arp_refresh = 0;
     try std.testing.expectError(error.EmptyGatewayWeights, scenarios.validate(weights));
+}
+
+test "a disabled conversation stays out of seeded runs, explicit workloads and saved Smith inputs" {
+    const scenarios = Simulation.Scenarios;
+    var weights: scenarios.Weights = .{};
+    inline for (std.meta.fields(@TypeOf(scenarios.conversations))) |field| @field(weights, field.name) = 0;
+
+    var rng = std.Random.DefaultPrng.init(42);
+    inline for (comptime std.meta.tags(scenarios.Conversation)) |kind| {
+        if (comptime !@field(scenarios.conversations, @tagName(kind)).enabled) {
+            @field(weights, @tagName(kind)) = std.math.maxInt(u16);
+            try std.testing.expectError(error.EmptyConversationWeights, scenarios.validate(weights));
+            try std.testing.expectEqual(null, scenarios.chooseConversation(.bound, null, weights, rng.random()));
+            try std.testing.expectEqual(null, scenarios.chooseConversation(.bound, kind, weights, rng.random()));
+            try std.testing.expectEqual(null, std.mem.indexOfScalar(scenarios.Conversation, scenarios.mandatory_conversations, kind));
+
+            var empty: std.testing.Smith = .{ .in = &.{} };
+            var input: Router.Debug.SimulationFuzzInput = undefined;
+            input.read(&empty, .{});
+            const fallback = input.conversation;
+            input.conversation = kind;
+
+            var buffer: [Router.Debug.SimulationFuzzInput.encoded_max]u8 = undefined;
+            var saved: std.testing.Smith = .{ .in = input.encode(&buffer) };
+            var profile: scenarios.Weights = .{};
+            @field(profile, @tagName(kind)) = std.math.maxInt(u16);
+            input.read(&saved, profile);
+            try std.testing.expectEqual(fallback, input.conversation);
+        }
+    }
 }
 
 test "a recorded campaign input replays the same structured Smith choices" {

@@ -51,39 +51,48 @@ const PathMtu = @import("path_mtu.zig");
 const Dns = @import("dns.zig");
 const Echo = @import("echo.zig");
 
-fn episode(when: Lease, weight: u16, comptime Program: type, mandatory: bool) struct {
+fn episode(when: Lease, weight: u16, comptime Program: type, options: struct { mandatory: bool = false, enabled: bool = true }) struct {
     when: Lease,
     weight: ?u16,
     Program: type,
     steps: usize,
     mandatory: bool,
+    enabled: bool,
     generate: *const fn (*Sim.ConversationTurn) anyerror!void,
 } {
-    return .{ .when = when, .weight = weight, .steps = std.meta.fields(Program.Steps).len, .Program = Program, .generate = Program.step, .mandatory = mandatory };
+    return .{
+        .when = when,
+        .weight = weight,
+        .Program = Program,
+        .steps = std.meta.fields(Program.Steps).len,
+        .generate = Program.step,
+        .mandatory = options.mandatory,
+        .enabled = options.enabled,
+    };
 }
 pub const conversations = .{
-    .download = episode(.bound, 5, Tcp.Download, true),
-    .peer_rotation = episode(.bound, 1, PeerRotation, false),
-    .path_mtu = episode(.bound, 1, PathMtu, true),
-    .parallel_dns = episode(.bound, 2, Dns.ParallelDns, true),
-    .duplex_tcp = episode(.bound, 2, Tcp.DuplexTransfer, true),
-    .cancelled_download = episode(.bound, 1, Tcp.CancelledDownload, true),
-    .receive_window_update = episode(.bound, 1, Tcp.WindowUpdate, true),
-    .dns_fallback = episode(.bound, 1, Dns.Fallback, true),
-    .interleaved_echo = episode(.bound, 1, Echo, true),
-    .fragmented_feedback = episode(.bound, 1, @import("fragmented_feedback.zig"), false),
-    .ntp = episode(.bound, 1, @import("ntp.zig"), true),
-    .half_closed_upload = episode(.bound, 1, @import("half_closed_upload.zig"), true),
-    .udp_filtering = episode(.bound, 1, @import("udp_filtering.zig"), true),
-    .stun_discovery = episode(.bound, 1, @import("stun_discovery.zig"), false),
-    .traceroute = episode(.bound, 1, @import("traceroute.zig"), true),
-    .ecn_tcp = episode(.bound, 1, @import("ecn_tcp.zig"), true),
-    .rtp_checksums = episode(.bound, 1, @import("udp_filtering.zig").EchoCall, true),
-    .gateway_failover = episode(.bound, 1, @import("gateway_failover.zig"), false),
-    .pipelined_dns = episode(.bound, 1, @import("pipelined_dns.zig"), true),
-    .negative_dns = episode(.bound, 1, @import("negative_dns.zig"), true),
-    .edns_udp = episode(.bound, 1, @import("edns.zig"), true),
-    .udp_hairpin = episode(.bound, 1, @import("udp_hairpin.zig"), false),
+    .download = episode(.bound, 5, Tcp.Download, .{ .mandatory = true }),
+    .peer_rotation = episode(.bound, 1, PeerRotation, .{}),
+    .path_mtu = episode(.bound, 1, PathMtu, .{ .mandatory = true }),
+    .parallel_dns = episode(.bound, 2, Dns.ParallelDns, .{ .mandatory = true }),
+    .duplex_tcp = episode(.bound, 2, Tcp.DuplexTransfer, .{ .mandatory = true }),
+    .cancelled_download = episode(.bound, 1, Tcp.CancelledDownload, .{ .mandatory = true }),
+    .receive_window_update = episode(.bound, 1, Tcp.WindowUpdate, .{ .mandatory = true }),
+    .dns_fallback = episode(.bound, 1, Dns.Fallback, .{ .mandatory = true }),
+    .interleaved_echo = episode(.bound, 1, Echo, .{ .mandatory = true }),
+    .fragmented_feedback = episode(.bound, 1, @import("fragmented_feedback.zig"), .{}),
+    .ntp = episode(.bound, 1, @import("ntp.zig"), .{ .mandatory = true }),
+    .half_closed_upload = episode(.bound, 1, @import("half_closed_upload.zig"), .{ .mandatory = true }),
+    .udp_filtering = episode(.bound, 1, @import("udp_filtering.zig"), .{ .mandatory = true }),
+    .stun_discovery = episode(.bound, 1, @import("stun_discovery.zig"), .{}),
+    .traceroute = episode(.bound, 1, @import("traceroute.zig"), .{ .mandatory = true }),
+    .ecn_tcp = episode(.bound, 1, @import("ecn_tcp.zig"), .{ .mandatory = true }),
+    .rtp_checksums = episode(.bound, 1, @import("udp_filtering.zig").EchoCall, .{ .mandatory = true }),
+    .gateway_failover = episode(.bound, 1, @import("gateway_failover.zig"), .{}),
+    .pipelined_dns = episode(.bound, 1, @import("pipelined_dns.zig"), .{ .mandatory = true }),
+    .negative_dns = episode(.bound, 1, @import("negative_dns.zig"), .{ .mandatory = true }),
+    .edns_udp = episode(.bound, 1, @import("edns.zig"), .{ .mandatory = true }),
+    .udp_hairpin = episode(.bound, 1, @import("udp_hairpin.zig"), .{ .enabled = false }),
 };
 
 pub const ClientScenario = std.meta.FieldEnum(@TypeOf(clients));
@@ -102,10 +111,17 @@ pub const ConversationState = blk: {
     break :blk @Struct(.auto, null, &names, &types, &@as([fields.len]std.builtin.Type.StructField.Attributes, @splat(.{})));
 };
 
+pub fn enabled(scenario: anytype) bool {
+    if (@TypeOf(scenario) != Conversation) return true;
+    return switch (scenario) {
+        inline else => |kind| @field(conversations, @tagName(kind)).enabled,
+    };
+}
+
 pub const mandatory_conversations = blk: {
     var tags: []const Conversation = &.{};
     for (std.meta.tags(Conversation)) |kind| {
-        if (@field(conversations, @tagName(kind)).mandatory) tags = tags ++ .{kind};
+        if (enabled(kind) and @field(conversations, @tagName(kind)).mandatory) tags = tags ++ .{kind};
     }
     break :blk tags;
 };
@@ -158,8 +174,9 @@ fn chooseWeighted(comptime table: anytype, comptime prefix: []const u8, availabl
 pub fn validate(weights: Weights) !void {
     inline for (.{ clients, conversations, gateways }, .{ "", "", "wan_" }, .{ error.EmptyScenarioWeights, error.EmptyConversationWeights, error.EmptyGatewayWeights }) |table, prefix, err| {
         var total: u32 = 0;
-        inline for (std.meta.fields(@TypeOf(table))) |field| {
-            if (@field(table, field.name).weight != null) total += @field(weights, prefix ++ field.name);
+        inline for (comptime std.meta.tags(std.meta.FieldEnum(@TypeOf(table)))) |tag| {
+            const name = @tagName(tag);
+            if (enabled(tag) and @field(table, name).weight != null) total += @field(weights, prefix ++ name);
         }
         if (total == 0) return err;
     }
@@ -215,11 +232,12 @@ pub fn gatewayScenario(lease: Lease, input: GatewayInput, weights: Weights, rand
     return chooseWeighted(gateways, "wan_", available, weights, random);
 }
 
-pub fn chooseConversation(lease: Lease, weights: Weights, random: std.Random) ?Conversation {
+pub fn chooseConversation(lease: Lease, preferred: ?Conversation, weights: Weights, random: std.Random) ?Conversation {
     var available: std.EnumSet(Conversation) = .empty;
-    inline for (comptime std.meta.tags(Conversation)) |s| if (@field(conversations, @tagName(s)).when == lease) {
+    inline for (comptime std.meta.tags(Conversation)) |s| if (enabled(s) and @field(conversations, @tagName(s)).when == lease) {
         available.insert(s);
     };
+    if (preferred) |kind| if (available.contains(kind)) return kind;
     return chooseWeighted(conversations, "", available, weights, random);
 }
 

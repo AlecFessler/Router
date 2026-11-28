@@ -1956,14 +1956,14 @@ pub const Network = struct {
     }
 
     fn conversationKind(self: *Network, index: usize) Scenarios.Conversation {
-        var random = std.Random.DefaultPrng.init(self.seed +% index);
         const required = Scenarios.mandatory_conversations;
-        return if (index < required.len)
-            required[index]
-        else if (index - required.len < self.workload.conversations.len)
-            self.workload.conversations[index - required.len]
-        else
-            Scenarios.chooseConversation(.bound, self.weights, random.random()).?;
+        if (index < required.len) return required[index];
+
+        const requested = self.workload.conversations;
+        const slot = index - required.len;
+        const preferred = if (slot < requested.len) requested[slot] else null;
+        var random = std.Random.DefaultPrng.init(self.seed +% index);
+        return Scenarios.chooseConversation(.bound, preferred, self.weights, random.random()).?;
     }
 
     fn conversation(self: *Network, peer: *Peer, kind: Scenarios.Conversation, index: usize, phase: usize) !void {
