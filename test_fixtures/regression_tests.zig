@@ -228,6 +228,7 @@ pub const Harness = struct {
         };
         errdefer self.deinit();
 
+        State.io = io;
         State.lan_ip = options.lan_ip;
         State.lan_subnet_mask = options.lan_subnet_mask;
         State.wan_lease = options.wan_lease;
@@ -3450,6 +3451,36 @@ test "readiness from cold start negotiates WAN and LAN leases and resolves gatew
     try std.testing.expectEqual(outside, ip.get(.src));
     try std.testing.expectEqual(peer, ip.get(.dst));
     _ = try Router.Protocols.Udp.parse(ip.get(.payload), ip);
+}
+
+test "unhandled packet logging must be rate limited" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const Unhandled = Router.Debug.Unhandled;
+    State.io = io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(path);
+
+    var sink = try Unhandled.Sink.open(io, path);
+    const previous = Unhandled.sink;
+    Unhandled.sink = &sink;
+    defer Unhandled.sink = previous;
+
+    for (0..50) |_| Unhandled.report(.wan, "flood", .{});
+    sink.close();
+
+    const contents = try tmp.dir.readFileAlloc(io, "unhandled.log", alloc, .limited(1 << 20));
+    defer alloc.free(contents);
+
+    var lines: usize = 0;
+    for (contents) |byte| {
+        if (byte == '\n') lines += 1;
+    }
+    try std.testing.expect(lines <= 5);
 }
 
 test "DHCP client must reject unusable lease masks and gateways" {
