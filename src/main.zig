@@ -61,7 +61,7 @@ pub fn main(init: std.process.Init) !void {
         }
         if (mock_nic.receive(iface)) |packet| {
             var views: ViewStack = .{};
-            Ethernet.handle(packet, mock_nic, iface, &views) catch |err| {
+            Ethernet.handle(.{ .nic = packet }, mock_nic, iface, &views) catch |err| {
                 mock_nic.release(packet);
                 std.debug.print("Error: {}\n", .{err});
             };

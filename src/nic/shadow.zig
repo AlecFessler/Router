@@ -130,7 +130,7 @@ pub const Mock = struct {
         defer Log.packet_id = null;
         const nic = self.api();
         var views: Router.Protocols.ViewStack = .{};
-        Ethernet.handle(nic.receive(iface).?, nic, iface, &views) catch |err| {
+        Ethernet.handle(.{ .nic = nic.receive(iface).? }, nic, iface, &views) catch |err| {
             self.emit('E', id, @errorName(err));
             nic.release(buffer);
         };

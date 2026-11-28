@@ -372,7 +372,7 @@ pub const Peer = struct {
         const input = self.network.mock.inject(self.iface, bytes);
         var views: Router.Protocols.ViewStack = .{};
         Router.Debug.Unhandled.seen = false;
-        Router.Protocols.Ethernet.handle(input, nic, self.iface, &views) catch |err| {
+        Router.Protocols.Ethernet.handle(.{ .nic = input }, nic, self.iface, &views) catch |err| {
             nic.release(input);
             return err;
         };

@@ -11,6 +11,7 @@ const ICMPv4PacketView = Router.Protocols.ICMPv4.ICMPv4PacketView;
 const IFace = Router.Nic.Api.IFace;
 const IPv4Protocol = Router.Protocols.IPv4;
 const NicApi = Router.Nic.Api.Api;
+const PacketBuffer = Router.PacketBuffer;
 const PcapParser = Router.TestFixtures.PcapParser;
 const TestUtils = Router.TestFixtures.Utils;
 const View = Router.Meta.View.View;
@@ -49,7 +50,7 @@ pub fn parse(icmpv4_view: ICMPv4PacketView) !DestinationUnreachableMsgView {
 }
 
 pub fn handle(
-    buffer: []u8,
+    buffer: PacketBuffer,
     device: NicApi,
     iface: IFace,
     views: *ViewStack,
@@ -57,6 +58,7 @@ pub fn handle(
     const icmpv4_view = views.getView(.icmpv4);
     const view = try parse(icmpv4_view.*);
     Cli.enter(.destination_unreachable, view);
+
     const code: Code = @enumFromInt(icmpv4_view.get(.code));
     switch (code) {
         .host_unreachable, .port_unreachable, .fragmentation_needed => {
@@ -74,7 +76,7 @@ pub fn handle(
                 "ICMPv4: {f} unhandled",
                 .{Format.enumLabel(code)},
             );
-            device.release(buffer);
+            buffer.release(device);
         },
     }
 }

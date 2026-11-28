@@ -24,6 +24,7 @@ const IFace = Router.Nic.Api.IFace;
 const IPv4 = Router.Protocols.IPv4.IPv4;
 const Mac = Router.Protocols.Ethernet.Mac;
 const NicApi = Router.Nic.Api.Api;
+const PacketBuffer = Router.PacketBuffer;
 const PcapParser = Router.TestFixtures.PcapParser;
 const View = Router.Meta.View.View;
 const ViewStack = Router.Protocols.ViewStack;
@@ -82,7 +83,7 @@ fn senderIsOnLink(iface: IFace, my_ip: IPv4, sender_ip: IPv4) bool {
 }
 
 pub fn handle(
-    buffer: []u8,
+    buffer: PacketBuffer,
     device: NicApi,
     iface: IFace,
     views: *ViewStack,
@@ -104,9 +105,9 @@ pub fn handle(
     };
     const my_mac = device.macAddress(iface);
 
-    if (my_ip == null) return device.release(buffer);
-    if (view.get(.sender_mac)[0] & 1 != 0) return device.release(buffer);
-    if (view.fieldCmp(.sender_mac, .{ .eq = my_mac })) return device.release(buffer);
+    if (my_ip == null) return buffer.release(device);
+    if (view.get(.sender_mac)[0] & 1 != 0) return buffer.release(device);
+    if (view.fieldCmp(.sender_mac, .{ .eq = my_mac })) return buffer.release(device);
 
     if (iface == .lan) {
         const sender = view.get(.sender_ip);
@@ -122,7 +123,7 @@ pub fn handle(
         const other_iface: IFace = if (iface == .lan) .wan else .lan;
         const sender = view.get(.sender_mac);
         if (std.meta.eql(sender, device.macAddress(other_iface)) or std.meta.eql(sender, [_]u8{0} ** 6))
-            return device.release(buffer);
+            return buffer.release(device);
 
         const now = std.Io.Timestamp.now(table.io, .boot);
         const recent = now.toNanoseconds() < table.defend_after.toNanoseconds();
@@ -134,7 +135,7 @@ pub fn handle(
             try Router.Protocols.DHCPv4.declineWan(device, ethernet_view.get(.vlan_tags));
         }
         table.defend_after = now.addDuration(.fromSeconds(10));
-        return device.release(buffer);
+        return buffer.release(device);
     }
 
     const opcode = view.get(.opcode);
@@ -158,7 +159,7 @@ pub fn handle(
                 );
 
                 device.transmit(tx_buffer[0..writer.end]);
-                defer device.release(buffer);
+                defer buffer.release(device);
 
                 const sender_ip = view.get(.sender_ip);
                 const sender_mac = view.get(.sender_mac);
@@ -166,11 +167,11 @@ pub fn handle(
                 if (!senderIsOnLink(iface, my_ip.?, sender_ip)) return;
                 learn(device, iface, table, sender_ip, sender_mac, false);
             } else {
-                device.release(buffer);
+                buffer.release(device);
             }
         },
         .reply => {
-            defer device.release(buffer);
+            defer buffer.release(device);
             if (!view.fieldCmp(.target_mac, .{ .eq = my_mac })) return;
             if (view.fieldCmp(.sender_ip, .{ .eq = IPv4{ 0, 0, 0, 0 } })) return;
             if (view.fieldCmp(.target_ip, .{ .eq = my_ip.? })) {
@@ -551,7 +552,7 @@ fn testHandle(
     var parent_view = ethernet_view;
     var views: ViewStack = .{};
     views.setView(.ethernet, &parent_view);
-    try handle(frame, device, iface, &views);
+    try handle(.{ .nic = frame }, device, iface, &views);
 }
 
 test "handle() replies to LAN requests and probes with the incoming VLAN tags" {

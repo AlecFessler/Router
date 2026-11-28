@@ -10,6 +10,7 @@ const IFace = Router.Nic.Api.IFace;
 const IPv4PacketView = Router.Protocols.IPv4.IPv4PacketView;
 const IPv4Protocol = Router.Protocols.IPv4;
 const NicApi = Router.Nic.Api.Api;
+const PacketBuffer = Router.PacketBuffer;
 const PcapParser = Router.TestFixtures.PcapParser;
 const UdpFixtures = Router.TestFixtures.Udp;
 const View = Router.Meta.View.View;
@@ -55,7 +56,7 @@ pub fn parse(buffer: []const u8, ip_view: IPv4PacketView) !UdpPacketView {
 }
 
 pub fn handle(
-    buffer: []u8,
+    buffer: PacketBuffer,
     device: NicApi,
     iface: IFace,
     views: *ViewStack,

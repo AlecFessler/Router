@@ -338,7 +338,7 @@ pub const Harness = struct {
     pub fn runOne(self: *Harness, iface: IFace) bool {
         const packet = self.nic.api().receive(iface) orelse return false;
         var views: ViewStack = .{};
-        Ethernet.handle(packet, self.nic.api(), iface, &views) catch {
+        Ethernet.handle(.{ .nic = packet }, self.nic.api(), iface, &views) catch {
             // Mirror the production loop: the caller owns the RX buffer when
             // the handler returns an error.
             self.nic.api().release(packet);

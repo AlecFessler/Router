@@ -11,6 +11,7 @@ const IPv4Fixtures = Router.TestFixtures.IPv4;
 const IPv4FragmentTable = Router.Tables.IPv4FragmentTable.IPv4FragmentTable;
 const NatTable = Router.Tables.NatTable.NatTable;
 const NicApi = Router.Nic.Api.Api;
+const PacketBuffer = Router.PacketBuffer;
 const PcapParser = Router.TestFixtures.PcapParser;
 const PortAllocator = Router.Tables.NatTable.PortAllocator;
 const Tcp = Router.Protocols.Tcp;
@@ -120,7 +121,7 @@ fn parsePacket(buffer: []const u8, comptime quoted: bool) !IPv4PacketView {
 }
 
 pub fn handle(
-    buffer: []u8,
+    buffer: PacketBuffer,
     device: NicApi,
     iface: IFace,
     views: *ViewStack,
@@ -139,30 +140,40 @@ pub fn handle(
         .lan => view.fieldCmp(.dst, .{ .eq = lan_ip.* }),
         .wan => if (Router.State.wanLease()) |lease| view.fieldCmp(.dst, .{ .eq = lease.ip }) else false,
     };
+
     if (local_icmp and (offset != 0 or view.get(.more_fragments))) {
-        const echo_candidate = if (offset == 0)
-            view.get(.payload)[0] == @intFromEnum(ICMPv4.MessageType.echo_request)
-        else
-            iface == .lan or table.get(key) == null;
-        if (echo_candidate) {
+        const reassemble = if (offset == 0) switch (@as(ICMPv4.MessageType, @enumFromInt(view.get(.payload)[0]))) {
+            .echo_request, .destination_unreachable, .time_exceeded => true,
+            else => false,
+        } else iface == .lan or table.get(key) == null;
+
+        if (reassemble) {
             // An early WAN tail may also belong to NAT. Once the head identifies a
-            // local request, release the NIC buffers held for that possibility.
+            // message for reassembly, release the NIC buffers held for that possibility.
             if (iface == .wan and offset == 0) table.removeEntry(key, device);
+
             const reassembly = &Router.State.reassembly_tables[@intFromEnum(iface)];
-            switch (try reassembly.append(buffer, views.getView(.ethernet).*, view)) {
+            switch (try reassembly.append(buffer.bytes(), views.getView(.ethernet).*, view)) {
                 .complete => |frame| {
-                    try Router.Protocols.ICMPv4Messages.Echo.replyReassembled(frame, device, iface);
-                    return device.release(buffer);
+                    var ethernet = try Ethernet.parse(frame);
+                    var header = try parse(ethernet.get(.payload));
+
+                    var assembled: ViewStack = .{};
+                    assembled.setView(.ethernet, &ethernet);
+                    assembled.setView(.ipv4, &header);
+
+                    try ICMPv4.handle(.{ .reassembly = frame }, device, iface, &assembled);
+                    return buffer.release(device);
                 },
-                .assembling => |pending| if (iface == .lan or pending.has_first) return device.release(buffer),
+                .assembling => |pending| if (iface == .lan or pending.has_first) return buffer.release(device),
             }
         }
     }
 
     if (offset != 0) {
-        if (view.get(.ttl) <= 1) return device.release(buffer);
+        if (view.get(.ttl) <= 1) return buffer.release(device);
 
-        const lease = Router.State.wanLease() orelse return device.release(buffer);
+        const lease = Router.State.wanLease() orelse return buffer.release(device);
         const should_forward = switch (iface) {
             .lan => classifyDestination(view.get(.dst)) == .wan or
                 ((protocol == .udp or protocol == .tcp) and view.fieldCmp(.dst, .{ .eq = lan_ip.* }) and
@@ -170,10 +181,12 @@ pub fn handle(
             .wan => view.fieldCmp(.dst, .{ .eq = lease.ip }) and
                 classifyDestination(view.get(.src)) == .wan,
         };
-        if (!should_forward) return device.release(buffer);
+        if (!should_forward) return buffer.release(device);
 
-        const pending = table.append(key, buffer, device) catch |err| {
-            if (local_icmp and err == error.FragmentBatchFull) return device.release(buffer);
+        // The pending-fragment queue owns each NIC buffer until the head arrives.
+        if (buffer != .nic) return error.InvalidField;
+        const pending = table.append(key, buffer.nic, device) catch |err| {
+            if (local_icmp and err == error.FragmentBatchFull) return buffer.release(device);
             return err;
         };
         switch (pending) {
@@ -198,7 +211,7 @@ pub fn handle(
                 "IPv4: packet with protocol: {f} unhandled",
                 .{Format.enumLabel(protocol)},
             );
-            device.release(buffer);
+            buffer.release(device);
         },
     }
 }
@@ -212,7 +225,7 @@ fn validLanSource(views: *ViewStack) bool {
 }
 
 pub fn forwardNat(
-    buffer: []u8,
+    buffer: PacketBuffer,
     device: NicApi,
     iface: IFace,
     views: *ViewStack,
@@ -228,15 +241,15 @@ pub fn forwardNat(
     const ip_view = views.getView(.ipv4);
     const first_fragment = ip_view.get(.more_fragments);
 
-    const lease = Router.State.wanLease() orelse return device.release(buffer);
+    const lease = Router.State.wanLease() orelse return buffer.release(device);
 
     switch (iface) {
         .lan => {
             const destination = if (fields.service_peer) |peer| peer.ip else ip_view.get(.dst);
             if (classifyDestination(destination) != .wan)
-                return device.release(buffer);
+                return buffer.release(device);
 
-            if (!validLanSource(views)) return device.release(buffer);
+            if (!validLanSource(views)) return buffer.release(device);
 
             if (ip_view.get(.ttl) <= 1) {
                 return sendTtlExceeded(buffer, device, iface, views);
@@ -276,12 +289,12 @@ pub fn forwardNat(
         },
         .wan => {
             if (!ip_view.fieldCmp(.dst, .{ .eq = lease.ip }))
-                return device.release(buffer);
+                return buffer.release(device);
 
             // A source on the LAN, on the router itself, or in non-routable
             // space cannot legitimately arrive from the WAN (RFC 2827/BCP 38).
             if (classifyDestination(ip_view.get(.src)) != .wan)
-                return device.release(buffer);
+                return buffer.release(device);
 
             const key: NatTable.Key = .{
                 .protocol = ip_view.get(.protocol),
@@ -290,14 +303,14 @@ pub fn forwardNat(
             };
 
             const inside, const mapping = nat_table.inboundEntry(key) orelse
-                return device.release(buffer);
+                return buffer.release(device);
 
             const source_peer: NatTable.Peer = .{
                 .ip = ip_view.get(.src),
                 .port = transport_view.get(fields.lan),
             };
             if (!inside.permitsReply(mapping, source_peer))
-                return device.release(buffer);
+                return buffer.release(device);
 
             if (ip_view.get(.ttl) <= 1) {
                 return sendTtlExceeded(buffer, device, iface, views);
@@ -336,7 +349,7 @@ fn rewriteServiceAddress(views: *ViewStack, egress: IFace, service_peer: ?NatTab
 }
 
 fn forwardFirstFragment(
-    buffer: []u8,
+    buffer: PacketBuffer,
     device: NicApi,
     egress: IFace,
     next_hop: IPv4,
@@ -357,7 +370,7 @@ fn forwardFirstFragment(
     const payload_len = ip_view.get(.payload).len;
     const translation = if (table.get(key)) |existing| blk: {
         if (existing.nat_generation != generation or existing.first_payload_len != payload_len)
-            return device.release(buffer);
+            return buffer.release(device);
 
         break :blk existing;
     } else IPv4FragmentTable.Translation{
@@ -392,14 +405,14 @@ fn forwardFirstFragment(
         queued_views.setView(.ethernet, &ethernet_view);
         queued_views.setView(.ipv4, &queued_ip);
 
-        forwardFragment(queued_buffer, device, ingress, &queued_views, translation) catch {
+        forwardFragment(.{ .nic = queued_buffer }, device, ingress, &queued_views, translation) catch {
             device.release(queued_buffer);
         };
     }
 }
 
 pub fn forwardFragment(
-    buffer: []u8,
+    buffer: PacketBuffer,
     device: NicApi,
     iface: IFace,
     views: *ViewStack,
@@ -408,32 +421,32 @@ pub fn forwardFragment(
     const ip_view = views.getView(.ipv4);
     const offset = @as(usize, ip_view.get(.fragment_offset)) * 8;
 
-    if (offset < translation.first_payload_len) return device.release(buffer);
+    if (offset < translation.first_payload_len) return buffer.release(device);
 
-    const lease = Router.State.wanLease() orelse return device.release(buffer);
+    const lease = Router.State.wanLease() orelse return buffer.release(device);
 
     const ip, const generation, const service_peer = switch (iface) {
         .lan => blk: {
             const entry = nat_table.outboundEntry(translation.nat_key, lease.ip) orelse
-                return device.release(buffer);
+                return buffer.release(device);
 
             break :blk .{ entry.outside.ip, entry.generation, translation.nat_key.service_peer };
         },
         .wan => blk: {
             if (!ip_view.fieldCmp(.dst, .{ .eq = lease.ip }))
-                return device.release(buffer);
+                return buffer.release(device);
 
             const inside, const entry = nat_table.inboundEntry(translation.nat_key) orelse
-                return device.release(buffer);
+                return buffer.release(device);
 
             if (!entry.acceptsPeerIp(ip_view.get(.src)))
-                return device.release(buffer);
+                return buffer.release(device);
 
             break :blk .{ inside.ip, entry.generation, inside.service_peer };
         },
     };
 
-    if (generation != translation.nat_generation) return device.release(buffer);
+    if (generation != translation.nat_generation) return buffer.release(device);
 
     ip_view.setUpdateChecksum(.identification, translation.identification, views);
     switch (iface) {
@@ -451,7 +464,7 @@ pub fn forwardFragment(
 }
 
 pub fn forward(
-    buffer: []u8,
+    buffer: PacketBuffer,
     device: NicApi,
     egress: IFace,
     next_hop: IPv4,
@@ -460,7 +473,7 @@ pub fn forward(
     const ethernet_view = views.getView(.ethernet);
 
     if (ethernet_view.get(.vlan_tags).len != 0)
-        return device.release(buffer);
+        return buffer.release(device);
 
     const ip_view = views.getView(.ipv4);
     ip_view.setUpdateChecksum(.ttl, ip_view.get(.ttl) - 1, views);
@@ -471,18 +484,99 @@ pub fn forward(
     };
     ethernet_view.set(.src_mac, device.macAddress(egress));
 
-    const l2_header_len = buffer.len - ethernet_view.get(.payload).len;
-    const frame_len = @min(buffer.len, l2_header_len + ip_view.get(.total_length));
+    const bytes = buffer.bytes();
+    const l2_header_len = bytes.len - ethernet_view.get(.payload).len;
+    const frame_len = @min(bytes.len, l2_header_len + ip_view.get(.total_length));
 
-    const mac = arp_table.lookup(next_hop) orelse
-        return queueForArpResolution(
-            buffer[0..frame_len],
-            device,
-            .{ .iface = egress, .ip = next_hop },
-        );
+    const mac = arp_table.lookup(next_hop);
+    if (mac) |dst| ethernet_view.set(.dst_mac, dst);
 
-    ethernet_view.set(.dst_mac, mac);
-    device.transmit(buffer[0..frame_len]);
+    switch (buffer) {
+        .nic => |frame| {
+            if (mac == null)
+                return queueForArpResolution(frame[0..frame_len], device, .{ .iface = egress, .ip = next_hop });
+            device.transmit(frame[0..frame_len]);
+        },
+        .reassembly => |frame| {
+            const unresolved = if (mac == null) next_hop else null;
+            try transmitDatagram(frame[0..frame_len], device, egress, ip_view, unresolved);
+        },
+    }
+}
+
+// Copy into NIC-owned frames before transmitting or queueing for ARP.
+pub fn transmitDatagram(
+    frame: []const u8,
+    device: NicApi,
+    iface: IFace,
+    ip_view: *IPv4PacketView,
+    unresolved: ?IPv4,
+) !void {
+    const payload = ip_view.get(.payload);
+    const prefix = frame[0 .. frame.len - payload.len];
+
+    const header_len = @as(usize, ip_view.get(.ihl)) * 4;
+    const max_chunk = (Ethernet.PAYLOAD_LEN_MAX - header_len) & ~@as(usize, 7);
+    const split = ip_view.get(.total_length) > Ethernet.PAYLOAD_LEN_MAX and !ip_view.get(.dont_fragment);
+
+    const options = ip_view.get(.options);
+    var scratch: [40]u8 = undefined;
+    const copied_options = scratch[0..options.len];
+    if (split) {
+        @memcpy(copied_options, options);
+        try keepCopiedOptions(copied_options);
+    }
+
+    var offset: usize = 0;
+    while (offset < payload.len) {
+        const len = if (split) @min(max_chunk, payload.len - offset) else payload.len;
+        if (split) {
+            if (offset == max_chunk) @memcpy(options, copied_options);
+            ip_view.set(.total_length, @intCast(header_len + len));
+            ip_view.set(.more_fragments, offset + len < payload.len);
+            ip_view.set(.fragment_offset, @intCast(offset / 8));
+
+            ip_view.set(.header_checksum, 0);
+            var checksum = ip_view.checksum();
+            checksum.addFields(.version, .options);
+            ip_view.set(.header_checksum, checksum.finish());
+        }
+
+        const tx_buffer = device.nextTxBuffer(iface);
+        errdefer device.release(tx_buffer);
+
+        var writer: std.Io.Writer = .fixed(tx_buffer);
+        try writer.writeAll(prefix);
+        try writer.writeAll(payload[offset..][0..len]);
+
+        const packet = tx_buffer[0..writer.end];
+        if (unresolved) |ip| {
+            try queueForArpResolution(packet, device, .{ .iface = iface, .ip = ip });
+        } else {
+            device.transmit(packet);
+        }
+
+        offset += len;
+    }
+}
+
+// Preserve option alignment while removing first-fragment-only options.
+fn keepCopiedOptions(options: []u8) !void {
+    var i: usize = 0;
+    while (i < options.len) {
+        const kind = options[i];
+        if (kind == 0) break;
+        if (kind == 1) {
+            i += 1;
+            continue;
+        }
+
+        if (i + 1 >= options.len) return error.InvalidField;
+        const len = options[i + 1];
+        if (len < 2 or i + len > options.len) return error.InvalidField;
+        if (kind & 0x80 == 0) @memset(options[i..][0..len], 1);
+        i += len;
+    }
 }
 
 pub const DstClass = enum {

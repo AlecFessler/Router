@@ -2,6 +2,7 @@ pub const Config = @import("config.zig");
 pub const Debug = @import("debug/debug.zig");
 pub const Meta = @import("meta/meta.zig");
 pub const Nic = @import("nic/nic.zig");
+pub const PacketBuffer = @import("packet_buffer.zig").PacketBuffer;
 pub const Protocols = @import("protocols/protocols.zig");
 pub const Runtime = @import("runtime.zig");
 pub const State = @import("state.zig");
