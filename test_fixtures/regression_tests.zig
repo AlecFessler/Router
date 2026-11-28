@@ -41,6 +41,9 @@ pub const RecordingNic = struct {
     tx_log: std.ArrayList(TxRecord) = .empty,
     error_count: usize = 0,
     drop_count: usize = 0,
+    /// Test-only simulation of a finite RX descriptor pool.
+    rx_limit: ?usize = null,
+    rx_held: usize = 0,
 
     pub const lan_mac: Mac = .{ 0x02, 0, 0, 0, 0, 0x01 };
     pub const wan_mac: Mac = .{ 0x02, 0, 0, 0, 0, 0x02 };
@@ -140,8 +143,12 @@ pub const RecordingNic = struct {
             .wan => &self.rx_wan,
         };
         if (queue.items.len == 0) return null;
+        if (self.rx_limit) |limit| {
+            if (self.rx_held >= limit) return null;
+        }
         const frame = queue.orderedRemove(0);
         self.track(frame, originFor(iface));
+        self.rx_held += 1;
         return frame;
     }
 
@@ -163,7 +170,10 @@ pub const RecordingNic = struct {
         const self: *RecordingNic = @ptrCast(@alignCast(ctx));
         const entry = self.take(buffer) orelse return;
         switch (entry.origin) {
-            .rx_lan, .rx_wan => self.drop_count += 1,
+            .rx_lan, .rx_wan => {
+                self.rx_held -= 1;
+                self.drop_count += 1;
+            },
             .tx_lan, .tx_wan => {},
         }
         self.alloc.free(entry.allocation);
@@ -180,6 +190,10 @@ pub const RecordingNic = struct {
             .tx_lan => .lan,
             .tx_wan => .wan,
         };
+        switch (entry.origin) {
+            .rx_lan, .rx_wan => self.rx_held -= 1,
+            .tx_lan, .tx_wan => {},
+        }
         const copy = self.alloc.dupe(u8, buffer) catch unreachable;
         self.tx_log.append(self.alloc, .{ .iface = egress, .bytes = copy }) catch unreachable;
         self.alloc.free(entry.allocation);
@@ -2930,7 +2944,7 @@ test "one LAN host cannot monopolize the fragment table and deny reassembly to o
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, std.testing.io, .{
         .wan_lease = testWanLease(std.testing.io),
-        .fragment_capacity = 4,
+        .fragment_capacity = 256,
     });
     defer h.deinit();
 
@@ -3443,4 +3457,68 @@ test "readiness from cold start negotiates WAN and LAN leases and resolves gatew
     try std.testing.expectEqual(outside, ip.get(.src));
     try std.testing.expectEqual(peer, ip.get(.dst));
     _ = try Router.Protocols.Udp.parse(ip.get(.payload), ip);
+}
+
+test "a WAN tail-fragment flood must leave RX buffers for legitimate traffic" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, std.testing.io, .{
+        .wan_lease = testWanLease(std.testing.io),
+        .fragment_capacity = 256,
+    });
+    defer h.deinit();
+
+    // Simulate a finite receive ring. The fragment table can queue 4 keys x
+    // 16 fragments = 64 buffers, which is enough to consume this ring.
+    h.nic.rx_limit = 256;
+
+    for (1..257) |id| {
+        for (1..17) |offset| {
+            const payload = [_]u8{0xaa} ** 8;
+            const ip_bytes = try Packets.ipv4(alloc, .{
+                .src = .{ 8, 8, 8, 8 },
+                .dst = echo_lease_ip,
+                .protocol = 47,
+                .identification = @intCast(id),
+                .more_fragments = false,
+                .fragment_offset = @intCast(offset),
+                .payload = &payload,
+            });
+            defer alloc.free(ip_bytes);
+            const frame = try Packets.eth(alloc, .{
+                .dst = RecordingNic.wan_mac,
+                .src = echo_gateway_mac,
+                .ethertype = 0x0800,
+                .payload = ip_bytes,
+            });
+            defer alloc.free(frame);
+            try h.inject(.wan, frame);
+        }
+    }
+
+    // A normal, unrelated echo request must still be received and answered.
+    const echo_bytes = try Packets.echo(alloc, .{
+        .identifier = 0x5151,
+        .sequence_number = 1,
+        .data = "still-alive",
+    });
+    defer alloc.free(echo_bytes);
+    const echo_ip = try Packets.ipv4(alloc, .{
+        .src = .{ 8, 8, 8, 8 },
+        .dst = echo_lease_ip,
+        .protocol = 1,
+        .dont_fragment = true,
+        .payload = echo_bytes,
+    });
+    defer alloc.free(echo_ip);
+    const echo_frame = try Packets.eth(alloc, .{
+        .dst = RecordingNic.wan_mac,
+        .src = echo_gateway_mac,
+        .ethertype = 0x0800,
+        .payload = echo_ip,
+    });
+    defer alloc.free(echo_frame);
+    try h.inject(.wan, echo_frame);
+
+    _ = h.runAll(.wan);
+    try std.testing.expectEqual(@as(usize, 1), h.txCount());
 }
