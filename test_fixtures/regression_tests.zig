@@ -3444,3 +3444,113 @@ test "readiness from cold start negotiates WAN and LAN leases and resolves gatew
     try std.testing.expectEqual(peer, ip.get(.dst));
     _ = try Router.Protocols.Udp.parse(ip.get(.payload), ip);
 }
+
+test "a fragmented echo must not be evicted by unrelated fragment keys from one sender" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, std.testing.io, .{
+        .wan_lease = testWanLease(std.testing.io),
+    });
+    defer h.deinit();
+
+    const src_ip: IPv4 = .{ 8, 8, 8, 8 };
+
+    // Fill every reassembly slot with a non-first fragment for a different key.
+    for (1..17) |id| {
+        const payload = [_]u8{0xaa} ** 8;
+        const ip_bytes = try Packets.ipv4(alloc, .{
+            .src = src_ip,
+            .dst = echo_lease_ip,
+            .protocol = 1,
+            .identification = @intCast(id),
+            .more_fragments = false,
+            .fragment_offset = 8,
+            .payload = &payload,
+        });
+        defer alloc.free(ip_bytes);
+        const frame = try Packets.eth(alloc, .{
+            .dst = RecordingNic.wan_mac,
+            .src = echo_gateway_mac,
+            .ethertype = 0x0800,
+            .payload = ip_bytes,
+        });
+        defer alloc.free(frame);
+        try h.inject(.wan, frame);
+    }
+    _ = h.runAll(.wan);
+
+    // A legitimate fragmented echo request: 16 bytes in the first fragment,
+    // 8 bytes in the final fragment.
+    const icmp_bytes = try Packets.echo(alloc, .{
+        .message_type = 8,
+        .identifier = 0x5151,
+        .sequence_number = 1,
+        .data = "abcdefghijklmnop",
+    });
+    defer alloc.free(icmp_bytes);
+    const first_ip = try Packets.ipv4(alloc, .{
+        .src = src_ip,
+        .dst = echo_lease_ip,
+        .protocol = 1,
+        .identification = 100,
+        .more_fragments = true,
+        .fragment_offset = 0,
+        .payload = icmp_bytes[0..16],
+    });
+    defer alloc.free(first_ip);
+    const first_frame = try Packets.eth(alloc, .{
+        .dst = RecordingNic.wan_mac,
+        .src = echo_gateway_mac,
+        .ethertype = 0x0800,
+        .payload = first_ip,
+    });
+    defer alloc.free(first_frame);
+    try h.inject(.wan, first_frame);
+    _ = h.runAll(.wan);
+
+    // Churn 16 unrelated keys. These must not be able to evict the live echo
+    // reassembly between its first and final fragments.
+    for (17..33) |id| {
+        const payload = [_]u8{0xbb} ** 8;
+        const ip_bytes = try Packets.ipv4(alloc, .{
+            .src = src_ip,
+            .dst = echo_lease_ip,
+            .protocol = 1,
+            .identification = @intCast(id),
+            .more_fragments = false,
+            .fragment_offset = 8,
+            .payload = &payload,
+        });
+        defer alloc.free(ip_bytes);
+        const frame = try Packets.eth(alloc, .{
+            .dst = RecordingNic.wan_mac,
+            .src = echo_gateway_mac,
+            .ethertype = 0x0800,
+            .payload = ip_bytes,
+        });
+        defer alloc.free(frame);
+        try h.inject(.wan, frame);
+        _ = h.runAll(.wan);
+    }
+
+    const final_ip = try Packets.ipv4(alloc, .{
+        .src = src_ip,
+        .dst = echo_lease_ip,
+        .protocol = 1,
+        .identification = 100,
+        .more_fragments = false,
+        .fragment_offset = 2,
+        .payload = icmp_bytes[16..24],
+    });
+    defer alloc.free(final_ip);
+    const final_frame = try Packets.eth(alloc, .{
+        .dst = RecordingNic.wan_mac,
+        .src = echo_gateway_mac,
+        .ethertype = 0x0800,
+        .payload = final_ip,
+    });
+    defer alloc.free(final_frame);
+    try h.inject(.wan, final_frame);
+    _ = h.runAll(.wan);
+
+    try std.testing.expectEqual(@as(usize, 1), h.txCount());
+}
