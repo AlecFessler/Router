@@ -37,7 +37,7 @@ const Replay = struct {
             while (nic.receive(iface)) |packet| {
                 if (iface == .wan) Router.Protocols.DHCPv4.tickWan(self.io, nic) catch |err| self.failure(iface, err);
                 var views: Router.Protocols.ViewStack = .{};
-                Router.Protocols.Ethernet.handle(packet, nic, iface, &views) catch |err| {
+                Router.Protocols.Ethernet.handle(.{ .nic = packet }, nic, iface, &views) catch |err| {
                     self.failure(iface, err);
                     nic.release(packet);
                 };

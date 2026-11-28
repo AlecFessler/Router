@@ -61,6 +61,7 @@ const Format = Router.Meta.Format;
 const IFace = Router.Nic.Api.IFace;
 const IPv4 = Router.Protocols.IPv4;
 const NicApi = Router.Nic.Api.Api;
+const PacketBuffer = Router.PacketBuffer;
 const PcapParser = Router.TestFixtures.PcapParser;
 const View = Router.Meta.View.View;
 const ViewStack = Router.Protocols.ViewStack;
@@ -167,12 +168,12 @@ pub fn sameVlan(first: []const u8, second: []const u8) bool {
 }
 
 pub fn handle(
-    buffer: []u8,
+    buffer: PacketBuffer,
     device: NicApi,
     iface: IFace,
     views: *ViewStack,
 ) !void {
-    var view = try parse(buffer);
+    var view = try parse(buffer.bytes());
     Cli.enter(.ethernet, view);
     views.setView(.ethernet, &view);
     const ethertype = view.get(.ethertype);
@@ -185,7 +186,7 @@ pub fn handle(
                 "Ethernet: packet with ethertype {f} unhandled",
                 .{Format.enumLabel(ethertype)},
             );
-            device.release(buffer);
+            buffer.release(device);
         },
     }
 }

@@ -15,6 +15,7 @@ const IPv4PacketView = Router.Protocols.IPv4.IPv4PacketView;
 const IPv4Protocol = Router.Protocols.IPv4;
 const Mac = Router.Protocols.Ethernet.Mac;
 const NicApi = Router.Nic.Api.Api;
+const PacketBuffer = Router.PacketBuffer;
 const PcapParser = Router.TestFixtures.PcapParser;
 const UdpPacketView = Router.Protocols.Udp.UdpPacketView;
 const UdpProtocol = Router.Protocols.Udp;
@@ -343,7 +344,7 @@ fn isUsableNextHop(gateway: IPv4, offered: IPv4, mask: IPv4) bool {
 }
 
 pub fn handle(
-    buffer: []u8,
+    buffer: PacketBuffer,
     device: NicApi,
     iface: IFace,
     views: *ViewStack,
@@ -380,10 +381,10 @@ pub fn handle(
         .lan => {
             if (!view.fieldCmp(.op, .{ .eq = .BOOTREQUEST }) or
                 !view.fieldCmp(.relay_agent_ip, .{ .eq = ZERO_IP }))
-                return device.release(buffer);
+                return buffer.release(device);
 
             const server = options.server_id orelse lan_ip.*;
-            if (!std.meta.eql(server, lan_ip.*)) return device.release(buffer);
+            if (!std.meta.eql(server, lan_ip.*)) return buffer.release(device);
 
             const client: DhcpTable.Client = if (options.client_id) |id|
                 .{ .id = id }
@@ -395,11 +396,11 @@ pub fn handle(
             var assigned_ip: ?IPv4 = null;
             const reply: MessageType = switch (message_type) {
                 .decline => {
-                    const ip = options.requested_ip_address orelse return device.release(buffer);
+                    const ip = options.requested_ip_address orelse return buffer.release(device);
                     dhcp_table.decline(client, sender_mac, ip, views.getView(.ethernet).get(.vlan_tags));
                     if (dhcp_table.lookupByIp(ip) == null)
                         flushForwardingState(ip);
-                    return device.release(buffer);
+                    return buffer.release(device);
                 },
                 .discover => offer: {
                     assigned_ip = try dhcp_table.offer(
@@ -407,26 +408,26 @@ pub fn handle(
                         mac,
                         options.requested_ip_address,
                         OFFER_HOLD,
-                    ) orelse return device.release(buffer);
+                    ) orelse return buffer.release(device);
                     break :offer .offer;
                 },
-                .inform => if (has_ciaddr) .ack else return device.release(buffer),
+                .inform => if (has_ciaddr) .ack else return buffer.release(device),
                 .release => {
                     dhcp_table.release(client, sender_mac, ciaddr);
                     if (dhcp_table.lookupByIp(ciaddr) == null)
                         flushForwardingState(ciaddr);
-                    return device.release(buffer);
+                    return buffer.release(device);
                 },
                 .request => request: {
                     const requested = if (has_ciaddr)
                         ciaddr
                     else
-                        options.requested_ip_address orelse return device.release(buffer);
+                        options.requested_ip_address orelse return buffer.release(device);
 
                     if (!has_ciaddr and options.server_id == null and
                         classifyDestination(requested) == .lan and
                         dhcp_table.lookupByClient(client) == null)
-                        return device.release(buffer);
+                        return buffer.release(device);
 
                     dhcp_table.bindOrRenew(client, mac, requested, LAN_LEASE) catch |err| switch (err) {
                         error.InvalidIP, error.InvalidMac => break :request .nak,
@@ -439,7 +440,7 @@ pub fn handle(
                     Router.Debug.Unhandled.report(iface, "DHCPv4: message type {f} unhandled", .{
                         Format.enumLabel(message_type),
                     });
-                    return device.release(buffer);
+                    return buffer.release(device);
                 },
             };
 
@@ -465,13 +466,13 @@ pub fn handle(
             });
         },
         .wan => {
-            const transaction = if (wan_transaction.*) |*pending| pending else return device.release(buffer);
+            const transaction = if (wan_transaction.*) |*pending| pending else return buffer.release(device);
             if (!view.fieldCmp(.op, .{ .eq = .BOOTREPLY }) or xid != transaction.xid or
                 !std.meta.eql(mac, device.macAddress(.wan)))
-                return device.release(buffer);
+                return buffer.release(device);
 
-            const server = options.server_id orelse return device.release(buffer);
-            if (std.meta.eql(server, ZERO_IP)) return device.release(buffer);
+            const server = options.server_id orelse return buffer.release(device);
+            if (std.meta.eql(server, ZERO_IP)) return buffer.release(device);
             const offered_ip = view.get(.your_ip);
             const matches_server = if (transaction.expected_server) |expected|
                 std.meta.eql(server, expected)
@@ -481,22 +482,22 @@ pub fn handle(
 
             switch (message_type) {
                 .ack => {
-                    const sent_at = request_sent_at orelse return device.release(buffer);
-                    const requested_ip = transaction.requested_ip orelse return device.release(buffer);
-                    if (!std.meta.eql(offered_ip, requested_ip)) return device.release(buffer);
-                    if (!isUsableWanAddress(offered_ip)) return device.release(buffer);
+                    const sent_at = request_sent_at orelse return buffer.release(device);
+                    const requested_ip = transaction.requested_ip orelse return buffer.release(device);
+                    if (!std.meta.eql(offered_ip, requested_ip)) return buffer.release(device);
+                    if (!isUsableWanAddress(offered_ip)) return buffer.release(device);
 
-                    const mask = options.subnet_mask orelse return device.release(buffer);
-                    const gateway = options.router orelse return device.release(buffer);
+                    const mask = options.subnet_mask orelse return buffer.release(device);
+                    const gateway = options.router orelse return buffer.release(device);
                     if (!isUsableNextHop(gateway, offered_ip, mask))
-                        return device.release(buffer);
-                    const lifetime = options.lease_time orelse return device.release(buffer);
+                        return buffer.release(device);
+                    const lifetime = options.lease_time orelse return buffer.release(device);
                     const lease_ns = lifetime.toNanoseconds();
                     const t1: std.Io.Duration = options.renewal_time orelse .fromNanoseconds(@divTrunc(lease_ns, 2));
                     const t2: std.Io.Duration = options.rebinding_time orelse .fromNanoseconds(@divTrunc(lease_ns * 7, 8));
                     if (t1.toNanoseconds() <= 0 or t1.toNanoseconds() >= t2.toNanoseconds() or
                         t2.toNanoseconds() >= lease_ns)
-                        return device.release(buffer);
+                        return buffer.release(device);
 
                     if (wan_lease.* == null) wan_arp_table.defend_after = .zero;
                     Router.State.setWanLease(.{
@@ -511,14 +512,14 @@ pub fn handle(
                     wan_transaction.* = null;
                 },
                 .nak => {
-                    if (request_sent_at == null) return device.release(buffer);
+                    if (request_sent_at == null) return buffer.release(device);
                     Router.State.setWanLease(null);
                     wan_transaction.* = null;
                 },
                 .offer => {
                     if (wan_lease.* != null or transaction.requested_ip != null or
                         !isUsableWanAddress(offered_ip))
-                        return device.release(buffer);
+                        return buffer.release(device);
 
                     transaction.requested_ip = offered_ip;
                     transaction.expected_server = server;
@@ -532,7 +533,7 @@ pub fn handle(
         },
     }
 
-    device.release(buffer);
+    buffer.release(device);
 }
 
 pub fn declineWan(device: NicApi, tags: []u8) !void {
