@@ -5,7 +5,8 @@ const Router = @import("router");
 pub const Scenarios = @import("scenarios/catalog.zig");
 const Fixtures = Router.TestFixtures.Synthetic;
 const Packets = Fixtures.Packets;
-const Runtime = Router.Debug.Runtime;
+const Runtime = Router.Runtime;
+const Config = Router.Config.Config;
 const Clock = Router.Debug.SimulationClock;
 const State = Router.State;
 const Sim = Router.Nic.Simulation;
@@ -2206,7 +2207,11 @@ pub fn run(
     const previous_mode = State.nat_filtering_mode;
     State.nat_filtering_mode = workload.filtering_mode;
     defer State.nat_filtering_mode = previous_mode;
-    try Runtime.setup(mock.alloc, io, mock.api(), lan, mask);
+    const cfg: Config = .{
+        .lan_rx_buffer_count = Sim.Mock.lan_rx_buffer_count,
+        .wan_rx_buffer_count = Sim.Mock.wan_rx_buffer_count,
+    };
+    try Runtime.setup(cfg, mock.alloc, io, mock.api(), lan, mask);
     {
         defer Runtime.teardown(mock.alloc, mock.api());
         defer for (&network.fragments) |*model| model.entries.deinit(mock.alloc);

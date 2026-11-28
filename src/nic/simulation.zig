@@ -117,6 +117,9 @@ pub threadlocal var observation: ?*Observation = null;
 threadlocal var injected: ?[]const u8 = null;
 
 pub const Mock = struct {
+    pub const lan_rx_buffer_count: usize = 4096;
+    pub const wan_rx_buffer_count: usize = 4096;
+
     alloc: std.mem.Allocator,
     io: std.Io,
     captures: ?[2]Capture = null,

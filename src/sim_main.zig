@@ -2,7 +2,8 @@ pub const trace_router_handlers = true;
 const std = @import("std");
 const Router = @import("router");
 
-const Runtime = Router.Debug.Runtime;
+const Runtime = Router.Runtime;
+const Config = Router.Config.Config;
 const Sim = Router.Nic.Simulation;
 const Network = Router.Debug.NetworkSimulation;
 const IFace = Router.Nic.Api.IFace;
@@ -186,7 +187,11 @@ fn replayFiles(init: std.process.Init, dir: std.Io.Dir, io: std.Io, mock: *Sim.M
     Router.State.nat_filtering_mode = std.meta.stringToEnum(Network.FilteringMode, saved_mode) orelse return error.InvalidFilteringMode;
     defer Router.State.nat_filtering_mode = previous_mode;
     Router.Debug.Cli.enabled = false;
-    try Runtime.setup(init.gpa, io, mock.api(), .{ 192, 168, 86, 1 }, .{ 255, 255, 255, 0 });
+    const cfg: Config = .{
+        .lan_rx_buffer_count = Sim.Mock.lan_rx_buffer_count,
+        .wan_rx_buffer_count = Sim.Mock.wan_rx_buffer_count,
+    };
+    try Runtime.setup(cfg, init.gpa, io, mock.api(), .{ 192, 168, 86, 1 }, .{ 255, 255, 255, 0 });
     var replay = Replay{ .mock = mock, .io = io, .barrier = .{ .io = io }, .phases = phases.items[0..count] };
     {
         defer Runtime.teardown(init.gpa, mock.api());
