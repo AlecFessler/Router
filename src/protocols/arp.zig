@@ -135,6 +135,13 @@ pub fn handle(
         return buffer.release(device);
     }
 
+    const sender_mac = view.get(.sender_mac);
+    const wan_neighbor = iface == .wan and
+        Ethernet.sameVlan(ethernet_view.get(.vlan_tags), &.{}) and
+        ethernet_view.fieldCmp(.src_mac, .{ .eq = sender_mac }) and
+        !std.meta.eql(sender_mac, [_]u8{0} ** 6) and
+        !std.meta.eql(sender_mac, device.macAddress(.lan));
+
     const opcode = view.get(.opcode);
     switch (opcode) {
         .request => {
@@ -159,12 +166,22 @@ pub fn handle(
                 defer buffer.release(device);
 
                 const sender_ip = view.get(.sender_ip);
-                const sender_mac = view.get(.sender_mac);
                 if (view.fieldCmp(.sender_ip, .{ .eq = IPv4{ 0, 0, 0, 0 } })) return;
                 if (!senderIsOnLink(iface, my_ip.?, sender_ip)) return;
                 learn(device, iface, table, sender_ip, sender_mac, false);
             } else {
-                buffer.release(device);
+                defer buffer.release(device);
+                if (!wan_neighbor) return;
+
+                const gateway = wan_lease.*.?.router;
+                if (!view.fieldCmp(.sender_ip, .{ .eq = gateway }) or !view.fieldCmp(.target_ip, .{ .eq = gateway })) return;
+                if (!ethernet_view.fieldCmp(.dst_mac, .{ .eq = [_]u8{0xff} ** 6 })) return;
+
+                table.mutex.lockUncancelable(table.io);
+                defer table.mutex.unlock(table.io);
+                const index = table.indexOfValue(.ip, gateway) orelse return;
+                if (!std.meta.eql(table.table.items(.mac)[index], sender_mac))
+                    table.table.items(.needs_confirmation)[index] = true;
             }
         },
         .reply => {
@@ -173,22 +190,24 @@ pub fn handle(
             if (view.fieldCmp(.sender_ip, .{ .eq = IPv4{ 0, 0, 0, 0 } })) return;
             if (view.fieldCmp(.target_ip, .{ .eq = my_ip.? })) {
                 const sender_ip = view.get(.sender_ip);
-                const mac = view.get(.sender_mac);
                 if (!senderIsOnLink(iface, my_ip.?, sender_ip)) return;
-                learn(device, iface, table, sender_ip, mac, true);
+                learn(device, iface, table, sender_ip, sender_mac, iface == .lan or wan_neighbor);
             }
         },
     }
 }
 
-fn learn(device: NicApi, iface: IFace, table: *ArpTableModule.ArpTable, ip: IPv4, mac: Mac, reply_received: bool) void {
+fn learn(device: NicApi, iface: IFace, table: *ArpTableModule.ArpTable, ip: IPv4, mac: Mac, confirming_reply: bool) void {
     var expired: ?ArpWaitersTable.Entry = null;
     defer if (expired) |*entry| entry.release(device);
     const batch = blk: {
         table.mutex.lockUncancelable(table.io);
         defer table.mutex.unlock(table.io);
-        const changed = if (table.lookupLocked(ip)) |old| !std.meta.eql(old, mac) else false;
-        if (changed and !reply_received) return;
+        const needs_reply = if (table.entryLocked(ip)) |entry|
+            entry.needs_confirmation or !std.meta.eql(entry.mac, mac)
+        else
+            false;
+        if (needs_reply and !confirming_reply) return;
         var pending = arp_waiters_table.take(.{ .iface = iface, .ip = ip });
         if (pending) |entry| {
             if (entry.deadline.untilNow(table.io, .boot).toNanoseconds() >= 0) {
@@ -196,7 +215,7 @@ fn learn(device: NicApi, iface: IFace, table: *ArpTableModule.ArpTable, ip: IPv4
                 pending = null;
             }
         }
-        if (changed and pending == null) return;
+        if (needs_reply and pending == null) return;
         table.cacheLocked(ip, mac);
         break :blk pending orelse return;
     };
