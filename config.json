@@ -1,0 +1,9 @@
+{
+  "fragment_capacity": 127,
+  "arp_waiters_capacity": 127,
+  "arp_capacity": 256,
+  "nat_capacity": 16384,
+  "arp_ttl_seconds": 300,
+  "arp_waiters_timeout_seconds": 2,
+  "fragment_timeout_seconds": 30
+}
