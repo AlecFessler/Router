@@ -5,10 +5,13 @@ const ArpTable = Router.Tables.ArpTable.ArpTable;
 const ArpWaitersTable = Router.Tables.ArpWaitersTable.ArpWaitersTable;
 const DhcpTable = Router.Tables.DhcpTable.DhcpTable;
 const DHCPv4Lease = Router.Protocols.DHCPv4.DHCPv4Lease;
+const Echo = Router.Protocols.ICMPv4Messages.Echo;
 const Ethernet = Router.Protocols.Ethernet;
+const ICMPv4 = Router.Protocols.ICMPv4;
 const IFace = Router.Nic.Api.IFace;
 const IPv4 = Router.Protocols.IPv4.IPv4;
 const IPv4FragmentTable = Router.Tables.IPv4FragmentTable.IPv4FragmentTable;
+const IPv4Protocol = Router.Protocols.IPv4;
 const Mac = Router.Protocols.Ethernet.Mac;
 const NatTable = Router.Tables.NatTable.NatTable;
 const NatFilteringMode = Router.Tables.NatTable.NatTable.FilteringMode;
@@ -3566,4 +3569,98 @@ test "synthetic UDP encodes a computed zero checksum as all ones" {
     });
     defer std.testing.allocator.free(bytes);
     try std.testing.expectEqual(@as(u16, 0xffff), std.mem.readInt(u16, bytes[6..8], .big));
+}
+
+test "endpoint-dependent NAT must forward an echo reply for a low echo identifier" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, std.testing.io, .{
+        .wan_lease = testWanLease(std.testing.io),
+        .nat_filtering_mode = .endpoint_dependent,
+    });
+    defer h.deinit();
+
+    const lease_ip: IPv4 = .{ 203, 0, 113, 50 };
+    const gateway_ip: IPv4 = .{ 203, 0, 113, 1 };
+    const echo_client_ip: IPv4 = .{ 192, 168, 86, 42 };
+    const echo_client_mac: Mac = .{ 0x02, 0xaa, 0x00, 0x00, 0x00, 0x01 };
+    const remote_ip: IPv4 = .{ 8, 8, 8, 8 };
+
+    h.cacheArp(.wan, gateway_ip, gateway_mac);
+    h.cacheArp(.lan, echo_client_ip, echo_client_mac);
+
+    // A low identifier is a common ping identifier. The port allocator must
+    // choose a different outside identifier because <1024 is reserved.
+    var request_body = [_]u8{ 0, 1, 0, 1 } ++ [_]u8{'a'} ** 8;
+    const request_icmp = try Packets.icmp(alloc, .{
+        .message_type = 8,
+        .code = 0,
+        .body = &request_body,
+    });
+    defer alloc.free(request_icmp);
+    const request_ip = try Packets.ipv4(alloc, .{
+        .src = echo_client_ip,
+        .dst = remote_ip,
+        .protocol = 1,
+        .dont_fragment = true,
+        .payload = request_icmp,
+    });
+    defer alloc.free(request_ip);
+    const request_frame = try Packets.eth(alloc, .{
+        .dst = RecordingNic.lan_mac,
+        .src = echo_client_mac,
+        .ethertype = 0x0800,
+        .payload = request_ip,
+    });
+    defer alloc.free(request_frame);
+    try h.inject(.lan, request_frame);
+    _ = h.runAll(.lan);
+    try std.testing.expectEqual(@as(usize, 1), h.txCount());
+
+    const out_ip = try IPv4Protocol.parse((try Ethernet.parse(h.txAt(0).bytes)).get(.payload));
+    const out_icmp = try ICMPv4.parse(out_ip.get(.payload));
+    const out_echo = try Echo.parse(out_icmp);
+    const outside_identifier = out_echo.get(.identifier);
+    try std.testing.expect(outside_identifier != 1);
+
+    var reply_body = [_]u8{ 0, 0, 0, 0 } ++ [_]u8{'a'} ** 8;
+    reply_body[0] = @intCast(outside_identifier >> 8);
+    reply_body[1] = @intCast(outside_identifier & 0xff);
+    reply_body[2] = 0;
+    reply_body[3] = 1;
+    const reply_icmp = try Packets.icmp(alloc, .{
+        .message_type = 0,
+        .code = 0,
+        .body = &reply_body,
+    });
+    defer alloc.free(reply_icmp);
+    const reply_ip = try Packets.ipv4(alloc, .{
+        .src = remote_ip,
+        .dst = lease_ip,
+        .protocol = 1,
+        .dont_fragment = true,
+        .payload = reply_icmp,
+    });
+    defer alloc.free(reply_ip);
+    const reply_frame = try Packets.eth(alloc, .{
+        .dst = RecordingNic.wan_mac,
+        .src = gateway_mac,
+        .ethertype = 0x0800,
+        .payload = reply_ip,
+    });
+    defer alloc.free(reply_frame);
+    try h.inject(.wan, reply_frame);
+    _ = h.runAll(.wan);
+
+    try std.testing.expectEqual(@as(usize, 2), h.txCount());
+    const delivered = h.txAt(1);
+    try std.testing.expectEqual(IFace.lan, delivered.iface);
+    const eth = try Ethernet.parse(delivered.bytes);
+    try std.testing.expectEqual(echo_client_mac, eth.get(.dst_mac));
+    const ip = try IPv4Protocol.parse(eth.get(.payload));
+    try std.testing.expectEqual(echo_client_ip, ip.get(.dst));
+    try std.testing.expectEqual(remote_ip, ip.get(.src));
+
+    const icmp = try ICMPv4.parse(ip.get(.payload));
+    try std.testing.expectEqual(.echo_reply, icmp.get(.message_type));
+    try std.testing.expectEqualSlices(u8, &request_body, icmp.get(.payload));
 }

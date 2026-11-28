@@ -307,7 +307,7 @@ pub fn forwardNat(
 
             const source_peer: NatTable.Peer = .{
                 .ip = ip_view.get(.src),
-                .port = transport_view.get(fields.lan),
+                .port = if (inside.protocol == .icmp) inside.port else transport_view.get(fields.lan),
             };
             if (!inside.permitsReply(mapping, source_peer))
                 return buffer.release(device);
