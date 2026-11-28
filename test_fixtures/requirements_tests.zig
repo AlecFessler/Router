@@ -132,6 +132,58 @@ test "REQ-03 answer local ARP and resolve a cold WAN next hop before forwarding"
     try eq(f.gm, (try f.Eth.parse(h.txAt(1).bytes)).get(.dst_mac));
 }
 
+test "REQ-03 revalidate a changed WAN gateway before forwarding queued traffic" {
+    var h = try f.warm();
+    defer h.deinit();
+
+    const replacement: f.Eth.Mac = .{ 2, 0, 0, 0, 2, 2 };
+    const announce: P.ArpOpts = .{ .sender_mac = replacement, .sender_ip = f.gateway, .target_ip = f.gateway };
+    var original = announce;
+    original.sender_mac = f.gm;
+    try f.arpFrame(&h, .wan, .{ .vid = 0 }, original);
+    try f.arpFrame(&h, .wan, .{ .vid = 37 }, announce);
+    try eq(f.gm, State.wan_arp_table.lookup(f.gateway).?);
+
+    try f.arpFrame(&h, .wan, .{ .vid = 0 }, announce);
+    try eq(null, State.wan_arp_table.lookup(f.gateway));
+    try eq(0, h.txCount());
+
+    const reply_options: P.ArpOpts = .{
+        .opcode = 2,
+        .sender_mac = replacement,
+        .sender_ip = f.gateway,
+        .target_mac = f.Nic.wan_mac,
+        .target_ip = f.public,
+    };
+    const reply = try P.arp(alloc, reply_options);
+    defer alloc.free(reply);
+    const frame = try P.eth(alloc, .{ .src = replacement, .dst = f.Nic.wan_mac, .ethertype = 0x0806, .payload = reply });
+    defer alloc.free(frame);
+    try f.inject(&h, .wan, frame);
+    try eq(null, State.wan_arp_table.lookup(f.gateway));
+
+    const udp = try P.udp(alloc, f.client, f.peer, .{ .payload = "after failover" });
+    defer alloc.free(udp);
+    try f.send(&h, .lan, .{ .src = f.client, .dst = f.peer, .payload = udp });
+    try eq(1, h.txCount());
+    try eq(f.Iface.wan, h.txAt(0).iface);
+    const request = try R.Protocols.Arp.parse((try f.Eth.parse(h.txAt(0).bytes)).get(.payload));
+    try eq(.request, request.get(.opcode));
+    try eq(f.gateway, request.get(.target_ip));
+
+    try f.arpFrame(&h, .wan, .{ .vid = 37 }, reply_options);
+    try eq(null, State.wan_arp_table.lookup(f.gateway));
+    try eq(1, h.txCount());
+
+    try f.inject(&h, .wan, frame);
+    try eq(replacement, State.wan_arp_table.lookup(f.gateway).?);
+    try eq(2, h.txCount());
+    try eq(replacement, (try f.Eth.parse(h.txAt(1).bytes)).get(.dst_mac));
+    const ip = try f.emitted(&h, 1, .wan);
+    const forwarded = try R.Protocols.Udp.parse(ip.get(.payload), ip);
+    try std.testing.expectEqualSlices(u8, "after failover", forwarded.get(.payload));
+}
+
 test "REQ-04 TCP and UDP round trips preserve payload and separate clients sharing a source port" {
     inline for (.{ R.Protocols.Tcp, R.Protocols.Udp }, .{ 6, 17 }) |transport, proto| {
         var h = try f.warm();
