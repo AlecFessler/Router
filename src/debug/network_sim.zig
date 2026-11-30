@@ -884,42 +884,38 @@ pub const Peer = struct {
             }
             return;
         }
-        if (step == .restart or step == .after_expiry) {
-            if (self.iface == .wan) {
-                if (step == .restart) {
-                    // A restart loses volatile lease state; do not rely on the
-                    // preceding ARP conflict having cleared it.
-                    Router.State.setWanLease(null);
-                    Router.State.wan_transaction = null;
-                    try self.tickWan();
-                    self.transaction_id = try self.dhcp(.discover, .{}, wan_mac, @splat(0));
-                }
-            } else {
-                const job = self.network.expiry_probe;
-                const nat = &State.nat_table;
-                const generation = nat.next_generation;
-                const bindings = nat.inside.count();
-                try self.inject(try packet(alloc, job, false, false, 64));
-                try self.expectDrop();
-                if (nat.inside.count() != bindings or nat.outside.count() != bindings or nat.next_generation != generation or
-                    nat.inside.contains(job.insideKey()) or State.arp_waiters_table.table.count() != 0) return error.StateChangedWithoutWanLease;
-                if (step == .after_expiry) return self.network.wan_change.drop(self, .after_expiry);
-                const bound = table.lookupByIp(host) orelse return error.MissingLanLease;
-                if (table.table.get(bound).state != .bound) return error.WrongLeaseState;
-                const pool_before = table.ip_pool.items.len;
-                const expected_nat = try AfterLeaseRemoval.predict(self.network, &State.nat_table, host);
-                defer self.network.mock.alloc.free(expected_nat.survivors);
-                try self.inject(try Fixtures.DhcpClient.frame(alloc, mac, .{ .message_type = 7, .ciaddr = host }));
-                try self.count(0);
-                for (table.table.items(.ip)) |ip| if (std.meta.eql(ip, host)) return error.StaleReleasedAddress;
-                if (table.ip_pool.items.len != pool_before + 1 or State.lan_arp_table.indexOfValue(.ip, host) != null) return error.StaleReleasedAddress;
-                for (table.ip_pool.items) |ip| {
-                    if (std.meta.eql(ip, host)) break;
-                } else return error.AddressNotReturned;
-                try expected_nat.check(nat);
-                self.network.used = expected_nat.used;
-            }
+        if (step == .release_lan_lease and self.iface == .lan) {
+            if (State.wanLease() == null) return error.WanLeaseLostOnConflict;
+            const nat = &State.nat_table;
+            const bound = table.lookupByIp(host) orelse return error.MissingLanLease;
+            if (table.table.get(bound).state != .bound) return error.WrongLeaseState;
+            const pool_before = table.ip_pool.items.len;
+            const expected_nat = try AfterLeaseRemoval.predict(self.network, &State.nat_table, host);
+            defer self.network.mock.alloc.free(expected_nat.survivors);
+
+            try self.inject(try Fixtures.DhcpClient.frame(alloc, mac, .{ .message_type = 7, .ciaddr = host }));
+            try self.count(0);
+            for (table.table.items(.ip)) |ip| if (std.meta.eql(ip, host)) return error.StaleReleasedAddress;
+            if (table.ip_pool.items.len != pool_before + 1 or State.lan_arp_table.indexOfValue(.ip, host) != null) return error.StaleReleasedAddress;
+            for (table.ip_pool.items) |ip| {
+                if (std.meta.eql(ip, host)) break;
+            } else return error.AddressNotReturned;
+
+            try expected_nat.check(nat);
+            self.network.used = expected_nat.used;
             return;
+        }
+        if (step == .after_expiry and self.iface == .lan) {
+            const job = self.network.expiry_probe;
+            const nat = &State.nat_table;
+            const generation = nat.next_generation;
+            const bindings = nat.inside.count();
+
+            try self.inject(try packet(alloc, job, false, false, 64));
+            try self.expectDrop();
+            if (nat.inside.count() != bindings or nat.outside.count() != bindings or nat.next_generation != generation or
+                nat.inside.contains(job.insideKey()) or State.arp_waiters_table.table.count() != 0) return error.StateChangedWithoutWanLease;
+            return self.network.wan_change.drop(self, .after_expiry);
         }
         if (self.iface == .wan) {
             if (step == .rejected_offer or step == .new_wan_address) {
@@ -956,19 +952,6 @@ pub const Peer = struct {
                     try self.expectDrop();
                     try self.network.wan_change.drop(self, .new_wan_address);
                 } else if (State.wanLease() != null) return error.LeaseAfterNak;
-            } else if (step == .bind_again) {
-                const xid = self.transaction_id;
-                for ([_]u8{ 2, 5 }) |kind| {
-                    const options = try Fixtures.dhcpServerOptions(alloc, kind, gateway, mask, gateway, 16);
-                    try self.inject(try Fixtures.dhcpFrame(alloc, 2, xid, wan_mac, @splat(0), wan, gateway, wan, options));
-                    try self.count(0);
-                    if (kind == 2) {
-                        try self.tickWan();
-                        _ = try self.dhcp(.request, .{ .xid = xid }, wan_mac, @splat(0));
-                    }
-                }
-                const lease = State.wanLease() orelse return error.MissingWanLease;
-                if (lease.expiration_deadline.untilNow(self.network.io, .boot).toSeconds() != -16) return error.WrongWanLease;
             } else if (step == .retry_renewal or step == .rebind or step == .expire) {
                 try self.tickWan();
                 switch (step) {
@@ -1002,12 +985,12 @@ pub const Peer = struct {
             } else if (step == .renew) {
                 try self.tickWan();
                 const xid = try self.dhcp(.request, .{}, wan_mac, wan);
-                const opts = try Fixtures.dhcpServerOptions(alloc, 5, gateway, mask, gateway, 3600);
+                const opts = try Fixtures.dhcpServerOptions(alloc, 5, gateway, mask, gateway, 16);
                 try self.inject(try Fixtures.dhcpFrame(alloc, 2, xid, wan_mac, @splat(0), wan, gateway, wan, opts));
                 try self.count(0);
                 const lease = State.wanLease() orelse return error.MissingWanLease;
-                if (lease.renewal_deadline.durationTo(lease.expiration_deadline).toSeconds() != 1800 or
-                    lease.renewal_deadline.untilNow(self.network.io, .boot).toSeconds() != -1800) return error.RenewalFailed;
+                if (lease.renewal_deadline.durationTo(lease.expiration_deadline).toSeconds() != 8 or
+                    lease.renewal_deadline.untilNow(self.network.io, .boot).toSeconds() != -8) return error.RenewalFailed;
             }
             return;
         }
