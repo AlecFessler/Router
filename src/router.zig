@@ -15,6 +15,7 @@ test {
     _ = @import("debug/campaign.zig");
     _ = Meta.Checksum;
     _ = Meta.View;
+    if (@import("builtin").os.tag == .linux) _ = Nic.LinuxPacket;
     _ = Protocols.Arp;
     _ = Protocols.DHCPv4;
     _ = Protocols.Ethernet;

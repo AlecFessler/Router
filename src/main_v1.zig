@@ -1,0 +1,89 @@
+//! router-v1 <lan-interface> <wan-interface> [config.json]
+//! Bind two dedicated, up, unbridged Ethernet ports with MTU 1500 and GRO/LRO off.
+//! Zig owns IPv4 and DHCP on both ports. Keep host addresses and DHCP clients
+//! on the management interface. Opening the sockets requires CAP_NET_RAW.
+const std = @import("std");
+const Router = @import("router");
+const Ethernet = Router.Protocols.Ethernet;
+const IFace = Router.Nic.Api.IFace;
+const PacketNic = Router.Nic.LinuxPacket.Nic;
+const buffers_per_interface = Router.Nic.LinuxPacket.buffers_per_interface;
+const loadConfig = Router.Config.load;
+const Runtime = Router.Runtime;
+const State = Router.State;
+const ViewStack = Router.Protocols.ViewStack;
+const tickWan = Router.Protocols.DHCPv4.tickWan;
+
+var stopping = std.atomic.Value(bool).init(false);
+
+fn stop(_: std.posix.SIG) callconv(.c) void {
+    stopping.store(true, .release);
+}
+
+fn run(io: std.Io, sockets: *PacketNic, iface: IFace) void {
+    const nic = sockets.api();
+    const tick_ms = 50;
+    var next_tick: i64 = 0;
+    var errors: usize = 0;
+
+    while (!stopping.load(.acquire) and !sockets.failed.load(.acquire)) {
+        const now = std.Io.Timestamp.now(io, .boot).toMilliseconds();
+        if (now >= next_tick) {
+            next_tick = now + tick_ms;
+            switch (iface) {
+                .wan => {
+                    State.arp_waiters_table.expire(nic);
+                    tickWan(io, nic) catch |err| std.log.warn("WAN DHCP: {t}", .{err});
+                },
+                .lan => State.dhcp_table.tickReclaim(nic) catch |err| std.log.warn("LAN address reclaim: {t}", .{err}),
+            }
+        }
+
+        if (nic.receive(iface)) |packet| {
+            var views: ViewStack = .{};
+            Ethernet.handle(.{ .nic = packet }, nic, iface, &views) catch |err| {
+                nic.release(packet);
+                errors += 1;
+                if (std.math.isPowerOfTwo(errors))
+                    std.log.warn("{t} handler errors {d}, latest {t}", .{ iface, errors, err });
+            };
+        } else {
+            sockets.wait(iface, @intCast(next_tick - now));
+        }
+    }
+}
+
+pub fn main(init: std.process.Init) !void {
+    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
+    defer args.deinit();
+    _ = args.skip();
+    const lan = args.next();
+    const wan = args.next();
+    const config_path = args.next();
+    if (lan == null or wan == null or args.next() != null) {
+        std.debug.print("Usage: router-v1 <lan-interface> <wan-interface> [config.json]\n", .{});
+        return error.InvalidArguments;
+    }
+
+    const cfg = try loadConfig(init.gpa, init.io, config_path, .{
+        .lan_rx_buffer_count = buffers_per_interface,
+        .wan_rx_buffer_count = buffers_per_interface,
+    });
+    var sockets = try PacketNic.init(init.gpa, init.io, lan.?, wan.?);
+    defer sockets.deinit(init.gpa);
+
+    Router.Debug.Cli.enabled = false;
+    const nic = sockets.api();
+    try Runtime.setup(cfg, init.gpa, init.io, nic, .{ 192, 168, 86, 1 }, .{ 255, 255, 255, 0 });
+    defer Runtime.teardown(init.gpa, nic);
+
+    const signal: std.posix.Sigaction = .{ .handler = .{ .handler = stop }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(.INT, &signal, null);
+    std.posix.sigaction(.TERM, &signal, null);
+
+    const worker = try std.Thread.spawn(.{}, run, .{ init.io, &sockets, IFace.wan });
+    std.log.info("LAN {s} at 192.168.86.1/24, WAN {s} using DHCP", .{ lan.?, wan.? });
+    run(init.io, &sockets, .lan);
+    worker.join();
+    if (sockets.failed.load(.acquire)) return error.PacketSocketFailed;
+}

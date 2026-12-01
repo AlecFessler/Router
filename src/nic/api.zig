@@ -33,8 +33,9 @@ pub const Api = struct {
         self.vtable.release(self.ptr, buffer);
     }
 
-    /// Real NIC implementations pad short Ethernet frames before transmission,
-    /// in hardware or software. `buffer` contains only the serialized frame.
+    /// Consumes the original buffer, optionally shortened from the end. RX buffers
+    /// transmit on the opposite interface. Buffers from nextTxBuffer transmit on
+    /// the requested interface. The NIC supplies any required Ethernet padding.
     pub fn transmit(self: Api, buffer: []u8) void {
         self.vtable.transmit(self.ptr, buffer);
     }

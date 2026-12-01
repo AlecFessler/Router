@@ -18,6 +18,26 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("router", router);
     b.installArtifact(exe);
 
+    if (target.result.os.tag == .linux) {
+        const v1 = b.addExecutable(.{
+            .name = "router-v1",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/main_v1.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        v1.root_module.addImport("router", router);
+        const install_v1 = b.addInstallArtifact(v1, .{});
+        b.getInstallStep().dependOn(&install_v1.step);
+        b.step("v1", "Build the Linux packet-socket router").dependOn(&install_v1.step);
+
+        const smoke = b.addSystemCommand(&.{"sh"});
+        smoke.addFileArg(b.path("test_fixtures/v1_smoke.sh"));
+        smoke.addArtifactArg(v1);
+        b.step("test-v1", "Exercise the router over isolated Linux Ethernet links").dependOn(&smoke.step);
+    }
+
     const shadow = b.addExecutable(.{
         .name = "router-shadow",
         .root_module = b.createModule(.{
