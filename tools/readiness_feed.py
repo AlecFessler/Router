@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 from dataclasses import dataclass
+from itertools import chain
 import socket
 import struct
 import sys
@@ -17,6 +19,8 @@ MAGIC = b"RLO1"
 CLOCK_REPORT = struct.Struct("!qQ")
 FRAME = struct.Struct("!QH")
 REFRESH_SECONDS = 20
+STREAM_TIMEOUT = 30
+RETRY_SECONDS = 1
 MAX_UNCERTAINTY_NS = 25_000_000
 
 
@@ -31,7 +35,10 @@ def calibrate(conn, source):
     for _ in range(7):
         start = time.time_ns()
         conn.sendall(b"P")
-        reply = read_exact(source, 8)
+        try:
+            reply = read_exact(source, 8)
+        except ValueError as exc:
+            raise ConnectionError("oracle closed during the clock probe") from exc
         end = time.time_ns()
         if reply is None:
             raise ConnectionError("oracle closed the clock probe")
@@ -68,10 +75,7 @@ def timed_frames(conn, stream):
             raise ValueError("unknown LAN feed message")
 
 
-def relay(conn, pcap):
-    # Import here so the decoder side can share the LAN protocol without a cycle.
-    from readiness_oracle import pcap_packets
-
+def relay(conn, frames, *, resuming=False):
     conn.sendall(MAGIC)
     source = conn.makefile("rb")
     with source:
@@ -86,6 +90,7 @@ def relay(conn, pcap):
                 return current
 
         current = sample()
+        cutoff = time.time() if resuming else None
         print(f"LAN feed clock offset {current.offset / 1e6:+.1f} ms, "
               f"uncertainty ±{current.uncertainty / 1e6:.1f} ms", file=sys.stderr, flush=True)
 
@@ -96,15 +101,18 @@ def relay(conn, pcap):
                     current = sample()
                 except OSError as exc:
                     failed.append(exc)
-                    conn.shutdown(socket.SHUT_RDWR)
+                    with suppress(OSError):
+                        conn.shutdown(socket.SHUT_RDWR)
                     return
 
         worker = threading.Thread(target=refresh, daemon=True)
         worker.start()
         try:
-            for at, frame in pcap_packets(pcap):
+            for at, frame in frames:
                 if failed:
                     raise failed[0]
+                if cutoff is not None and at < cutoff:
+                    continue
                 with lock:
                     timestamp = round(at * 1e9) + current.offset
                     if timestamp < 0:
@@ -116,7 +124,26 @@ def relay(conn, pcap):
                     conn.sendall(b"F" + FRAME.pack(timestamp, len(data)) + data)
         finally:
             finished.set()
-            worker.join(timeout=5)
+            with suppress(OSError):
+                conn.shutdown(socket.SHUT_RDWR)
+            worker.join()
+
+
+def forward(port, pcap):
+    from readiness_oracle import pcap_packets
+
+    frames = pcap_packets(pcap)
+    resuming = False
+    for first in frames:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+                conn.settimeout(STREAM_TIMEOUT)
+                relay(conn, chain((first,), frames), resuming=resuming)
+                return
+        except OSError as exc:
+            print(f"LAN feed disconnected ({exc}). Retrying.", file=sys.stderr, flush=True)
+            resuming = True
+            time.sleep(RETRY_SECONDS)
 
 
 def main():
@@ -126,8 +153,7 @@ def main():
     if not 1 <= args.port <= 65535:
         parser.error("invalid tunnel port")
     try:
-        with socket.create_connection(("127.0.0.1", args.port), timeout=5) as conn:
-            relay(conn, sys.stdin.buffer)
+        forward(args.port, sys.stdin.buffer)
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError) as exc:

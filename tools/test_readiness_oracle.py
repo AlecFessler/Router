@@ -11,8 +11,9 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
+from unittest.mock import patch
 
-from readiness_feed import MAGIC, relay, timed_frames
+from readiness_feed import MAGIC, forward, timed_frames
 from readiness_match import Decision, Matcher, Packet
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -228,9 +229,8 @@ class ReadinessTests(unittest.TestCase):
 
                 worker = Thread(target=receive)
                 worker.start()
-                with path.open("rb") as stream:
-                    relay(client, stream)
-                client.shutdown(socket.SHUT_WR)
+                with path.open("rb") as stream, patch("readiness_feed.socket.create_connection", return_value=client):
+                    forward(24687, stream)
                 worker.join(3)
             self.assertFalse(worker.is_alive())
         self.assertEqual(results[0][0], "clock")
@@ -238,6 +238,36 @@ class ReadinessTests(unittest.TestCase):
         self.assertEqual(results[1][0], "frame")
         self.assertAlmostEqual(results[1][1][0], 1000.123, places=2)
         self.assertEqual(results[1][1][1], actual_frame)
+
+    def test_lan_relay_reconnects_after_clock_timeout_in_the_same_pcap(self):
+        stale = ethernet(LAN_MAC, CLIENT_MAC, 0x0800, b"during outage")
+        fresh = ethernet(LAN_MAC, CLIENT_MAC, 0x0800, b"after reconnect")
+        stalled, silent = socket.socketpair()
+        client, server = socket.socketpair()
+        results = []
+        with TemporaryDirectory() as tmp, stalled, silent, client, server:
+            path = Path(tmp) / "lan.pcap"
+            pcap(path, [(0, stale), (500, stale), (2000, fresh)])
+            server.settimeout(3)
+
+            def receive():
+                with server.makefile("rb") as stream:
+                    if stream.read(4) == MAGIC:
+                        results.extend(timed_frames(server, stream))
+
+            worker = Thread(target=receive)
+            worker.start()
+            with (path.open("rb") as stream,
+                  patch("readiness_feed.socket.create_connection", side_effect=[stalled, client]) as connect,
+                  patch("readiness_feed.STREAM_TIMEOUT", 0.2), patch("readiness_feed.RETRY_SECONDS", 0),
+                  patch("readiness_feed.time.time", return_value=1001)):
+                forward(24687, stream)
+            worker.join(3)
+
+            self.assertEqual(connect.call_count, 2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual([kind for kind, _ in results], ["clock", "frame"])
+            self.assertEqual(results[1][1][1], fresh)
 
     def test_udp_translation_keeps_checksum_valid(self):
         body = transport(17, PEER, WAN, 123, 44999, b"under test", True)
