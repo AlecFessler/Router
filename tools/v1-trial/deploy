@@ -1,0 +1,179 @@
+#!/bin/bash
+# Installed in ~/router-v1 alongside the ReleaseSafe binary, config and static BusyBox.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+
+dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+action=${0##*/}
+wan=enp1s0f0
+lan=enp1s0f1
+bridge=br-wan
+bridge_id=8eda6d42-5b77-462d-a2bd-4953aa1d39ba
+wan_id=b0aecd73-f32f-4316-b7a0-2deb9e0fe2b0
+lan_id=6b3f674e-36b5-41b2-9b2a-72190f437b85
+management_id=cfe35dca-d30a-4356-b432-7ee799905d9d
+profiles=("$bridge_id" "$wan_id" "$lan_id")
+ports=("$wan" "$lan")
+state=/var/lib/router-v1-trial
+service=router-v1-trial.service
+holder=router-v1-netns.service
+bb="$dir/busybox"
+
+die() { echo "$*" >&2; exit 1; }
+connection() { nmcli -g GENERAL.CON-UUID device show "$1"; }
+bridged() { [[ $(readlink "/sys/class/net/$1/master") == */"$bridge" ]]; }
+feature() { ethtool -k "$1" | awk -v key="$2:" '$1 == key {print $2}'; }
+
+activate() {
+    local dev=$1 id=$2
+    if [[ $(connection "$dev" 2>/dev/null || :) == "$id" ]]; then return; fi
+    # Netlink and udev announce returning ports to NetworkManager asynchronously.
+    for ((attempt=0; attempt<5; attempt++)); do
+        if nmcli -w 10 connection up uuid "$id" ifname "$dev"; then return; fi
+        sleep 1
+    done
+    die "Could not activate $dev. Run restore-bridge again after checking NetworkManager."
+}
+
+check_bridge() {
+    [[ $(connection enp5s0) == "$management_id" ]] || die "Management connection changed."
+    [[ $(connection "$bridge") == "$bridge_id" ]] || die "Expected $bridge is not active."
+    [[ $(connection "$wan") == "$wan_id" && $(connection "$lan") == "$lan_id" ]] || die "X550 profiles changed."
+    bridged "$wan" && bridged "$lan" || die "Both X550 ports must belong to $bridge."
+}
+
+preflight() {
+    (cd "$dir" && sha256sum --quiet -c SHA256SUMS)
+    [[ ! -e $state ]] || die "A trial is already recorded. Use restore-bridge to finish it."
+    check_bridge
+
+    [[ $(ethtool -P "$wan") == *' b4:96:91:93:9c:6c' ]] || die "WAN permanent MAC changed."
+    [[ $(ethtool -P "$lan") == *' b4:96:91:93:9c:6e' ]] || die "LAN permanent MAC changed."
+    for dev in "${ports[@]}"; do
+        [[ $(readlink "/sys/class/net/$dev/device/driver") == */ixgbe ]] || die "$dev is not on ixgbe."
+        [[ $(cat "/sys/class/net/$dev/mtu") == 1500 ]] || die "$dev requires MTU 1500."
+    done
+
+    for id in "${profiles[@]}"; do
+        [[ $(nmcli -g connection.autoconnect connection show uuid "$id") == yes ]] || die "Unexpected autoconnect setting for $id."
+    done
+    for unit in "$service" "$holder"; do
+        [[ $(systemctl show -p LoadState --value "$unit") == not-found ]] || die "$unit already exists."
+    done
+}
+
+restore() {
+    if [[ ! -d $state ]]; then
+        check_bridge
+        echo "Original bridge already active."
+        return
+    fi
+
+    if systemctl is-active --quiet "$service"; then systemctl stop "$service"; fi
+    local pid dev gro lro id
+    pid=$(systemctl show -p MainPID --value "$holder")
+    if [[ $pid != 0 && -e /proc/$pid/ns/net ]]; then
+        for dev in "${ports[@]}"; do
+            if nsenter -t "$pid" -n "$bb" ip link show dev "$dev" >/dev/null 2>&1; then
+                nsenter -t "$pid" -n "$bb" ip link set dev "$dev" down
+                nsenter -t "$pid" -n "$bb" ip link set dev "$dev" netns "$$"
+            fi
+        done
+        systemctl stop "$holder"
+    fi
+
+    # Restore the original persistent profiles, including after a reboot mid-trial.
+    for id in "${profiles[@]}"; do nmcli connection modify uuid "$id" connection.autoconnect yes; done
+    activate "$bridge" "$bridge_id"
+    activate "$wan" "$wan_id"
+    activate "$lan" "$lan_id"
+    check_bridge
+
+    for dev in "${ports[@]}"; do
+        read -r gro lro < "$state/$dev"
+        ethtool -K "$dev" gro "$gro" lro "$lro"
+        [[ $(feature "$dev" generic-receive-offload) == "$gro" && $(feature "$dev" large-receive-offload) == "$lro" ]] || die "Could not restore offloads for $dev."
+    done
+    rm -- "$state/$wan" "$state/$lan"
+    rmdir -- "$state"
+    echo "Fiber and Google are bridged again. Trial logs are in $dir/router-events.log."
+}
+
+deploy() {
+    preflight
+    local dev gro lro id pid log_size
+    # Publish the recovery record before the first change to a network device.
+    local snapshot
+    snapshot=$(mktemp -d /var/lib/.router-v1.XXXXXXXX)
+    for dev in "${ports[@]}"; do
+        gro=$(feature "$dev" generic-receive-offload)
+        lro=$(feature "$dev" large-receive-offload)
+        [[ $gro =~ ^(on|off)$ && $lro =~ ^(on|off)$ ]] || die "Cannot read GRO/LRO on $dev."
+        echo "$gro $lro" > "$snapshot/$dev"
+    done
+    mv -T -- "$snapshot" "$state"
+    trap 'rc=$?; if (( rc != 0 )); then echo "Startup failed. Restoring the bridge." >&2; restore; fi; exit "$rc"' EXIT
+
+    systemd-run --collect --service-type=exec --unit="$holder" -p PrivateNetwork=yes /bin/sleep infinity
+    pid=$(systemctl show -p MainPID --value "$holder")
+    [[ $pid != 0 && -e /proc/$pid/ns/net && ! /proc/$pid/ns/net -ef /proc/self/ns/net ]] || die "Missing private network namespace."
+    nsenter -t "$pid" -n sysctl -qw net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 net.ipv4.ip_forward=0
+
+    # Keep a reboot from bridging Wi-Fi directly to the fiber while Google is in AP mode.
+    for id in "${profiles[@]}"; do nmcli connection modify uuid "$id" connection.autoconnect no; done
+    nmcli device disconnect "$lan"
+    nmcli device disconnect "$wan"
+    if [[ $(connection "$bridge" 2>/dev/null || :) == "$bridge_id" ]]; then nmcli connection down uuid "$bridge_id"; fi
+
+    for dev in "${ports[@]}"; do
+        if bridged "$dev"; then "$bb" brctl delif "$bridge" "$dev"; fi
+        "$bb" ip link set dev "$dev" down
+        "$bb" ip link set dev "$dev" netns "$pid"
+        nsenter -t "$pid" -n ethtool -K "$dev" gro off lro off
+        nsenter -t "$pid" -n "$bb" ip link set dev "$dev" up
+    done
+
+    log_size=0
+    if [[ -f $dir/router-events.log ]]; then log_size=$(stat -c %s "$dir/router-events.log"); fi
+    systemd-run --collect --service-type=exec --unit="$service" \
+        -p "NetworkNamespacePath=/proc/$pid/ns/net" -p User=alec -p AmbientCapabilities=CAP_NET_RAW \
+        -p CapabilityBoundingSet=CAP_NET_RAW -p NoNewPrivileges=yes -p "WorkingDirectory=$dir" \
+        "$dir/router-v1" "$lan" "$wan" "$dir/config.json"
+
+    for ((i=0; i<50; i++)); do
+        systemctl is-active --quiet "$service" || die "Router exited. Check journalctl -u $service."
+        if [[ -f $dir/router-events.log ]] && tail -c "+$((log_size + 1))" "$dir/router-events.log" | grep -F ' cutover start ' >/dev/null; then
+            trap - EXIT
+            echo "Router started. Check the event log for WAN and LAN lease_bound."
+            return
+        fi
+        sleep 0.1
+    done
+    die "Router did not log startup."
+}
+
+if [[ $# == 1 && $1 == --preflight ]]; then preflight; echo "Verified bundle, X550, bridge and management profiles."; exit 0; fi
+if [[ $# == 0 ]]; then
+    case "$action" in deploy|restore-bridge) ;; *) die "Unknown action $action." ;; esac
+    echo "Switch progress: sudo journalctl -fu router-v1-switch. DHCP/ARP: tail -F $dir/router-events.log"
+    if sudo systemd-run --wait --collect --service-type=exec --unit=router-v1-switch "$dir/$action" --worker; then
+        case "$action" in
+            deploy) echo "Router started. Watch $dir/router-events.log for the WAN and LAN leases." ;;
+            restore-bridge) echo "Original bridge verified." ;;
+        esac
+    else
+        rc=$?
+        sudo journalctl -b -u router-v1-switch -n 25 --no-pager
+        exit "$rc"
+    fi
+    exit 0
+fi
+
+[[ $# == 1 && $1 == --worker && $EUID == 0 ]] || die "Run deploy or restore-bridge without arguments."
+exec 9>/run/lock/router-v1-trial.lock
+flock -n 9 || die "Another switch is in progress."
+case "$action" in
+    deploy) deploy ;;
+    restore-bridge) restore ;;
+    *) die "Unknown action $action." ;;
+esac
