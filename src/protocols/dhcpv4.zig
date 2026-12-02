@@ -2,6 +2,7 @@ const std = @import("std");
 const Router = @import("router");
 
 const Cli = Router.Debug.Cli;
+const ControlLog = Router.Debug.ControlLog;
 const CsvParser = DHCPv4Fixtures.CsvParser;
 const DHCPv4Fixtures = Router.TestFixtures.DHCPv4;
 const DhcpTable = Router.Tables.DhcpTable.DhcpTable;
@@ -304,6 +305,29 @@ pub fn parseOption(reader: *std.Io.Reader) !?OptionValue {
     }
 }
 
+pub fn parseOptions(bytes: []u8) !RxOptions {
+    var options: RxOptions = .{};
+    var reader: std.Io.Reader = .fixed(bytes);
+    while (try parseOption(&reader)) |value| {
+        switch (value) {
+            .message_type => |message_type| {
+                if (options.message_type != null) return error.DuplicateMessageType;
+                options.message_type = message_type;
+            },
+            .requested_ip_address => |ip| options.requested_ip_address = ip,
+            .server_id => |ip| options.server_id = ip,
+            .client_id => |id| options.client_id = id,
+            .subnet_mask => |mask| options.subnet_mask = mask,
+            .router => |routers| options.router = routers[0],
+            .lease_time => |time| options.lease_time = time,
+            .renewal_time => |time| options.renewal_time = time,
+            .rebinding_time => |time| options.rebinding_time = time,
+            else => continue,
+        }
+    }
+    return options;
+}
+
 fn serializeOption(code: OptionType, value: anytype, writer: *std.Io.Writer) !void {
     const Value = @TypeOf(value);
     const encoded = switch (@typeInfo(Value)) {
@@ -381,6 +405,11 @@ fn isValidLease(offered: IPv4, mask: IPv4, gateway: IPv4, server: IPv4) bool {
     return true;
 }
 
+fn ignore(buffer: PacketBuffer, device: NicApi, iface: IFace, xid: u32, reason: []const u8) void {
+    ControlLog.event(.dhcp, iface, "ignored xid=0x{x:0>8} reason={s}", .{ xid, reason });
+    buffer.release(device);
+}
+
 pub fn handle(
     buffer: PacketBuffer,
     device: NicApi,
@@ -390,26 +419,7 @@ pub fn handle(
     const view = try parse(views.getView(.udp).get(.payload));
     Cli.enter(.dhcpv4, view);
 
-    var options: RxOptions = .{};
-    var reader: std.Io.Reader = .fixed(view.get(.options));
-    while (try parseOption(&reader)) |value| {
-        switch (value) {
-            .message_type => |message_type| {
-                if (options.message_type != null) return error.DuplicateMessageType;
-                options.message_type = message_type;
-            },
-            .requested_ip_address => |ip| options.requested_ip_address = ip,
-            .server_id => |ip| options.server_id = ip,
-            .client_id => |id| options.client_id = id,
-            .subnet_mask => |mask| options.subnet_mask = mask,
-            .router => |routers| options.router = routers[0],
-            .lease_time => |time| options.lease_time = time,
-            .renewal_time => |time| options.renewal_time = time,
-            .rebinding_time => |time| options.rebinding_time = time,
-            else => continue,
-        }
-    }
-
+    const options = try parseOptions(view.get(.options));
     const message_type = options.message_type orelse return error.MissingMessageType;
     const mac = view.get(.client_hw_addr)[0..6].*;
     const sender_mac = views.getView(.ethernet).get(.src_mac);
@@ -419,10 +429,10 @@ pub fn handle(
         .lan => {
             if (!view.fieldCmp(.op, .{ .eq = .BOOTREQUEST }) or
                 !view.fieldCmp(.relay_agent_ip, .{ .eq = ZERO_IP }))
-                return buffer.release(device);
+                return ignore(buffer, device, iface, xid, "op_or_relay");
 
             const server = options.server_id orelse lan_ip.*;
-            if (!std.meta.eql(server, lan_ip.*)) return buffer.release(device);
+            if (!std.meta.eql(server, lan_ip.*)) return ignore(buffer, device, iface, xid, "other_server");
 
             const client: DhcpTable.Client = if (options.client_id) |id|
                 .{ .id = id }
@@ -434,7 +444,7 @@ pub fn handle(
             var assigned_ip: ?IPv4 = null;
             const reply: MessageType = switch (message_type) {
                 .decline => {
-                    const ip = options.requested_ip_address orelse return buffer.release(device);
+                    const ip = options.requested_ip_address orelse return ignore(buffer, device, iface, xid, "missing_requested_ip");
                     dhcp_table.decline(client, sender_mac, ip, views.getView(.ethernet).get(.vlan_tags));
                     if (dhcp_table.lookupByIp(ip) == null)
                         flushForwardingState(ip);
@@ -446,10 +456,10 @@ pub fn handle(
                         mac,
                         options.requested_ip_address,
                         OFFER_HOLD,
-                    ) orelse return buffer.release(device);
+                    ) orelse return ignore(buffer, device, iface, xid, "pool_exhausted");
                     break :offer .offer;
                 },
-                .inform => if (has_ciaddr) .ack else return buffer.release(device),
+                .inform => if (has_ciaddr) .ack else return ignore(buffer, device, iface, xid, "missing_client_ip"),
                 .release => {
                     dhcp_table.release(client, sender_mac, ciaddr);
                     if (dhcp_table.lookupByIp(ciaddr) == null)
@@ -460,16 +470,22 @@ pub fn handle(
                     const requested = if (has_ciaddr)
                         ciaddr
                     else
-                        options.requested_ip_address orelse return buffer.release(device);
+                        options.requested_ip_address orelse return ignore(buffer, device, iface, xid, "missing_requested_ip");
 
                     if (!has_ciaddr and options.server_id == null and
                         classifyDestination(requested) == .lan and
                         dhcp_table.lookupByClient(client) == null)
-                        return buffer.release(device);
+                        return ignore(buffer, device, iface, xid, "unknown_rebooting_client");
 
                     dhcp_table.bindOrRenew(client, mac, requested, LAN_LEASE) catch |err| switch (err) {
-                        error.InvalidIP, error.InvalidMac => break :request .nak,
-                        else => return err,
+                        error.InvalidIP, error.InvalidMac => {
+                            ControlLog.event(.dhcp, iface, "request_rejected xid=0x{x:0>8} ip={f} reason={t}", .{ xid, ControlLog.ip(requested), err });
+                            break :request .nak;
+                        },
+                        else => {
+                            ControlLog.event(.dhcp, iface, "bind_error xid=0x{x:0>8} ip={f} error={t}", .{ xid, ControlLog.ip(requested), err });
+                            return err;
+                        },
                     };
                     assigned_ip = requested;
                     break :request .ack;
@@ -478,7 +494,7 @@ pub fn handle(
                     Router.Debug.Unhandled.report(iface, "DHCPv4: message type {f} unhandled", .{
                         Format.enumLabel(message_type),
                     });
-                    return buffer.release(device);
+                    return ignore(buffer, device, iface, xid, "unhandled_type");
                 },
             };
 
@@ -504,13 +520,13 @@ pub fn handle(
             });
         },
         .wan => {
-            const transaction = if (wan_transaction.*) |*pending| pending else return buffer.release(device);
+            const transaction = if (wan_transaction.*) |*pending| pending else return ignore(buffer, device, iface, xid, "no_transaction");
             if (!view.fieldCmp(.op, .{ .eq = .BOOTREPLY }) or xid != transaction.xid or
                 !std.meta.eql(mac, device.macAddress(.wan)))
-                return buffer.release(device);
+                return ignore(buffer, device, iface, xid, "op_xid_or_mac_mismatch");
 
-            const server = options.server_id orelse return buffer.release(device);
-            if (std.meta.eql(server, ZERO_IP)) return buffer.release(device);
+            const server = options.server_id orelse return ignore(buffer, device, iface, xid, "missing_server");
+            if (std.meta.eql(server, ZERO_IP)) return ignore(buffer, device, iface, xid, "invalid_server");
             const offered_ip = view.get(.your_ip);
             const matches_server = if (transaction.expected_server) |expected|
                 std.meta.eql(server, expected)
@@ -520,24 +536,25 @@ pub fn handle(
 
             switch (message_type) {
                 .ack => {
-                    const sent_at = request_sent_at orelse return buffer.release(device);
-                    const requested_ip = transaction.requested_ip orelse return buffer.release(device);
-                    if (!std.meta.eql(offered_ip, requested_ip)) return buffer.release(device);
-                    if (!isUsableWanAddress(offered_ip)) return buffer.release(device);
+                    const sent_at = request_sent_at orelse return ignore(buffer, device, iface, xid, "no_matching_request");
+                    const requested_ip = transaction.requested_ip orelse return ignore(buffer, device, iface, xid, "no_requested_ip");
+                    if (!std.meta.eql(offered_ip, requested_ip)) return ignore(buffer, device, iface, xid, "unexpected_address");
+                    if (!isUsableWanAddress(offered_ip)) return ignore(buffer, device, iface, xid, "unusable_address");
 
-                    const mask = options.subnet_mask orelse return buffer.release(device);
-                    const gateway = options.router orelse return buffer.release(device);
+                    const mask = options.subnet_mask orelse return ignore(buffer, device, iface, xid, "missing_mask");
+                    const gateway = options.router orelse return ignore(buffer, device, iface, xid, "missing_gateway");
                     if (!isValidLease(offered_ip, mask, gateway, server))
-                        return buffer.release(device);
-                    const lifetime = options.lease_time orelse return buffer.release(device);
+                        return ignore(buffer, device, iface, xid, "invalid_lease");
+                    const lifetime = options.lease_time orelse return ignore(buffer, device, iface, xid, "missing_lifetime");
                     const lease_ns = lifetime.toNanoseconds();
                     const t1: std.Io.Duration = options.renewal_time orelse .fromNanoseconds(@divTrunc(lease_ns, 2));
                     const t2: std.Io.Duration = options.rebinding_time orelse .fromNanoseconds(@divTrunc(lease_ns * 7, 8));
                     if (t1.toNanoseconds() <= 0 or t1.toNanoseconds() >= t2.toNanoseconds() or
                         t2.toNanoseconds() >= lease_ns)
-                        return buffer.release(device);
+                        return ignore(buffer, device, iface, xid, "invalid_timers");
 
-                    if (wan_lease.* == null) wan_arp_table.defend_after = .zero;
+                    const renewing = wan_lease.* != null;
+                    if (!renewing) wan_arp_table.defend_after = .zero;
                     Router.State.setWanLease(.{
                         .ip = offered_ip,
                         .subnet_mask = mask,
@@ -548,17 +565,24 @@ pub fn handle(
                         .expiration_deadline = sent_at.addDuration(lifetime),
                     });
                     wan_transaction.* = null;
+                    ControlLog.event(.dhcp, iface, "lease_{s} xid=0x{x:0>8} ip={f} mask={f} gateway={f} server={f} t1_s={d} t2_s={d} lease_s={d}", .{
+                        if (renewing) "renewed" else "bound", xid,                   ControlLog.ip(offered_ip), ControlLog.ip(mask),
+                        ControlLog.ip(gateway),               ControlLog.ip(server), t1.toSeconds(),            t2.toSeconds(),
+                        lifetime.toSeconds(),
+                    });
                 },
                 .nak => {
-                    if (request_sent_at == null) return buffer.release(device);
+                    if (request_sent_at == null) return ignore(buffer, device, iface, xid, "no_matching_request");
+                    ControlLog.event(.dhcp, iface, "nak_accepted xid=0x{x:0>8} server={f}", .{ xid, ControlLog.ip(server) });
                     Router.State.setWanLease(null);
                     wan_transaction.* = null;
                 },
                 .offer => {
                     if (wan_lease.* != null or transaction.requested_ip != null or
                         !isUsableWanAddress(offered_ip))
-                        return buffer.release(device);
+                        return ignore(buffer, device, iface, xid, "unexpected_offer");
 
+                    ControlLog.event(.dhcp, iface, "offer_selected xid=0x{x:0>8} ip={f} server={f}", .{ xid, ControlLog.ip(offered_ip), ControlLog.ip(server) });
                     transaction.requested_ip = offered_ip;
                     transaction.expected_server = server;
                     transaction.next_send = .zero;
@@ -576,6 +600,7 @@ pub fn handle(
 
 pub fn declineWan(device: NicApi, tags: []u8) !void {
     const lease = wan_lease.*.?;
+    ControlLog.event(.dhcp, .wan, "lease_relinquished ip={f} reason=arp_conflict", .{ControlLog.ip(lease.ip)});
     Router.State.setWanLease(null);
     wan_transaction.* = null;
     if (std.meta.eql(lease.server_id, ZERO_IP)) return; // Shadow lease has no issuing server.
@@ -598,6 +623,7 @@ pub fn tickWan(io: std.Io, device: NicApi) !void {
 
     if (wan_lease.*) |lease| {
         if (now_ns >= lease.expiration_deadline.toNanoseconds()) {
+            ControlLog.event(.dhcp, .wan, "lease_expired ip={f}", .{ControlLog.ip(lease.ip)});
             Router.State.setWanLease(null);
             wan_transaction.* = null;
         } else if (now_ns < lease.renewal_deadline.toNanoseconds()) {
@@ -611,7 +637,10 @@ pub fn tickWan(io: std.Io, device: NicApi) !void {
 
         const offer_timed_out = lease == null and transaction.requested_ip != null and
             transaction.retry_seconds == MAX_RETRY_SECONDS;
-        if (offer_timed_out) wan_transaction.* = null;
+        if (offer_timed_out) {
+            ControlLog.event(.dhcp, .wan, "offer_timed_out xid=0x{x:0>8} ip={f}", .{ transaction.xid, ControlLog.ip(transaction.requested_ip) });
+            wan_transaction.* = null;
+        }
     }
 
     if (wan_transaction.* == null) {
@@ -663,6 +692,12 @@ pub fn tickWan(io: std.Io, device: NicApi) !void {
         if (mac == null) tx.arp_target = next_hop;
     }
 
+    const phase: []const u8 = if (lease != null)
+        (if (tx.broadcast) "rebinding" else "renewing")
+    else if (tx.kind == .discover) "selecting" else "requesting";
+    ControlLog.event(.dhcp, .wan, "attempt phase={s} xid=0x{x:0>8} next_ms={d} arp_target={f}", .{
+        phase, tx.xid, now.durationTo(next_send).toMilliseconds(), ControlLog.ip(tx.arp_target),
+    });
     transaction.next_send = next_send;
     try transmit(device, .wan, tx);
 

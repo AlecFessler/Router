@@ -2,8 +2,10 @@
 //! Bind two dedicated, up, unbridged Ethernet ports with MTU 1500 and GRO/LRO off.
 //! Zig owns IPv4 and DHCP on both ports. Keep host addresses and DHCP clients
 //! on the management interface. Opening the sockets requires CAP_NET_RAW.
+//! Follow DHCPv4 and ARP events from its working directory with `tail -F router-events.log`.
 const std = @import("std");
 const Router = @import("router");
+const ControlLog = Router.Debug.ControlLog;
 const Ethernet = Router.Protocols.Ethernet;
 const IFace = Router.Nic.Api.IFace;
 const PacketNic = Router.Nic.LinuxPacket.Nic;
@@ -15,6 +17,7 @@ const ViewStack = Router.Protocols.ViewStack;
 const tickWan = Router.Protocols.DHCPv4.tickWan;
 
 var stopping = std.atomic.Value(bool).init(false);
+pub const std_options: std.Options = .{ .logFn = ControlLog.logFn };
 
 fn stop(_: std.posix.SIG) callconv(.c) void {
     stopping.store(true, .release);
@@ -33,13 +36,14 @@ fn run(io: std.Io, sockets: *PacketNic, iface: IFace) void {
             switch (iface) {
                 .wan => {
                     State.arp_waiters_table.expire(nic);
-                    tickWan(io, nic) catch |err| std.log.warn("WAN DHCP: {t}", .{err});
+                    tickWan(io, nic) catch |err| std.log.scoped(.dhcp).warn("iface=wan tick_error={t}", .{err});
                 },
-                .lan => State.dhcp_table.tickReclaim(nic) catch |err| std.log.warn("LAN address reclaim: {t}", .{err}),
+                .lan => State.dhcp_table.tickReclaim(nic) catch |err| std.log.scoped(.dhcp).warn("iface=lan reclaim_error={t}", .{err}),
             }
         }
 
         if (nic.receive(iface)) |packet| {
+            ControlLog.frame(iface, .rx, packet, "received");
             var views: ViewStack = .{};
             Ethernet.handle(.{ .nic = packet }, nic, iface, &views) catch |err| {
                 nic.release(packet);
@@ -77,12 +81,20 @@ pub fn main(init: std.process.Init) !void {
     try Runtime.setup(cfg, init.gpa, init.io, nic, .{ 192, 168, 86, 1 }, .{ 255, 255, 255, 0 });
     defer Runtime.teardown(init.gpa, nic);
 
+    ControlLog.open() catch |err| {
+        std.log.err("opening " ++ ControlLog.filename ++ ": {t}", .{err});
+        return err;
+    };
+    defer ControlLog.close(init.io);
+    std.log.scoped(.cutover).info("start lan={s} wan={s}", .{ lan.?, wan.? });
+    defer std.log.scoped(.cutover).info("stop", .{});
+
     const signal: std.posix.Sigaction = .{ .handler = .{ .handler = stop }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(.INT, &signal, null);
     std.posix.sigaction(.TERM, &signal, null);
 
     const worker = try std.Thread.spawn(.{}, run, .{ init.io, &sockets, IFace.wan });
-    std.log.info("LAN {s} at 192.168.86.1/24, WAN {s} using DHCP", .{ lan.?, wan.? });
+    std.log.info("LAN {s} at 192.168.86.1/24, WAN {s} using DHCP, events in " ++ ControlLog.filename, .{ lan.?, wan.? });
     run(init.io, &sockets, .lan);
     worker.join();
     if (sockets.failed.load(.acquire)) return error.PacketSocketFailed;

@@ -3,6 +3,7 @@ const std = @import("std");
 const Router = @import("router");
 const linux = std.os.linux;
 const Api = Router.Nic.Api.Api;
+const ControlLog = Router.Debug.ControlLog;
 const IFace = Router.Nic.Api.IFace;
 const Mac = Router.Protocols.Ethernet.Mac;
 
@@ -224,10 +225,12 @@ pub const Nic = struct {
         }
 
         if (msg.namelen >= @offsetOf(linux.sockaddr.ll, "pkttype") + 1 and source.pkttype == linux.PACKET.OTHERHOST) {
+            ControlLog.frame(iface, .rx_drop, buffer[0..@min(n, iov[0].len)], "other_host");
             release(ctx, buffer);
             return null;
         }
         if (n < linux.ETH.HLEN or n > iov[0].len or msg.flags & linux.MSG.CTRUNC != 0) {
+            ControlLog.frame(iface, .rx_drop, buffer[0..@min(n, iov[0].len)], "truncated");
             port.dropped(iface, "short or truncated RX frame");
             release(ctx, buffer);
             return null;
@@ -238,6 +241,7 @@ pub const Nic = struct {
         if (!has_aux) return buffer[0..n];
 
         if (aux.status.rx.CSUMNOTREADY or aux.status.rx.GSO_TCP) {
+            ControlLog.frame(iface, .rx_drop, buffer[0..n], "offload_pending");
             port.dropped(iface, "RX checksum or segmentation still pending");
             release(ctx, buffer);
             return null;
@@ -261,12 +265,14 @@ pub const Nic = struct {
         @memset(frame.bytes[buffer.len..n], 0);
         while (true) {
             const rc = linux.sendto(port.fd, &frame.bytes, n, 0, null, 0);
-            switch (linux.errno(rc)) {
+            const err = linux.errno(rc);
+            switch (err) {
                 .SUCCESS => if (rc != n) self.fail(iface, "short transmit", .IO),
                 .INTR => continue,
-                .AGAIN, .NOBUFS, .NETDOWN, .MSGSIZE => |err| port.dropped(iface, @tagName(err)),
-                else => |err| self.fail(iface, "transmit", err),
+                .AGAIN, .NOBUFS, .NETDOWN, .MSGSIZE => port.dropped(iface, @tagName(err)),
+                else => self.fail(iface, "transmit", err),
             }
+            if (rc == n) ControlLog.frame(iface, .tx, buffer, "sent") else ControlLog.frame(iface, .tx_failed, buffer, if (err == .SUCCESS) "short_write" else @tagName(err));
             return;
         }
     }

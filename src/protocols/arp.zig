@@ -17,6 +17,7 @@ const ArpFixtures = Router.TestFixtures.Arp;
 const ArpTableModule = Router.Tables.ArpTable;
 const ArpWaitersTable = Router.Tables.ArpWaitersTable.ArpWaitersTable;
 const Cli = Router.Debug.Cli;
+const ControlLog = Router.Debug.ControlLog;
 const CsvParser = ArpFixtures.CsvParser;
 const Ethernet = Router.Protocols.Ethernet;
 const EthernetFrameView = Router.Protocols.Ethernet.EthernetFrameView;
@@ -88,6 +89,7 @@ pub fn handle(
     iface: IFace,
     views: *ViewStack,
 ) !void {
+    errdefer |err| ControlLog.event(.arp, iface, "handler_error error={t}", .{err});
     const ethernet_view = views.getView(.ethernet);
     var view = try parse(ethernet_view.get(.payload));
     Cli.enter(.arp, view);
@@ -129,8 +131,8 @@ pub fn handle(
         const recent = now.toNanoseconds() < table.defend_after.toNanoseconds();
         if (!recent) {
             device.transmit(try requestFrame(device, iface, my_ip.?, my_ip.?, ethernet_view.get(.vlan_tags)));
-            std.log.scoped(.arp).warn("defending {t} address {any} against {x}", .{ iface, my_ip.?, &sender });
-        }
+            std.log.scoped(.arp).warn("iface={t} defending ip={f} peer_mac={x}", .{ iface, ControlLog.ip(my_ip), &sender });
+        } else ControlLog.event(.arp, iface, "conflict ip={f} peer_mac={x} defense=recent", .{ ControlLog.ip(my_ip), &sender });
         table.defend_after = now.addDuration(.fromSeconds(10));
         return buffer.release(device);
     }
@@ -178,10 +180,13 @@ pub fn handle(
                 if (!ethernet_view.fieldCmp(.dst_mac, .{ .eq = [_]u8{0xff} ** 6 })) return;
 
                 table.mutex.lockUncancelable(table.io);
-                defer table.mutex.unlock(table.io);
-                const index = table.indexOfValue(.ip, gateway) orelse return;
-                if (!std.meta.eql(table.table.items(.mac)[index], sender_mac))
+                const changed = if (table.indexOfValue(.ip, gateway)) |index| blk: {
+                    if (std.meta.eql(table.table.items(.mac)[index], sender_mac)) break :blk false;
                     table.table.items(.needs_confirmation)[index] = true;
+                    break :blk true;
+                } else false;
+                table.mutex.unlock(table.io);
+                if (changed) ControlLog.event(.arp, iface, "confirmation_needed ip={f} peer_mac={x}", .{ ControlLog.ip(gateway), &sender_mac });
             }
         },
         .reply => {
@@ -199,7 +204,10 @@ pub fn handle(
 
 fn learn(device: NicApi, iface: IFace, table: *ArpTableModule.ArpTable, ip: IPv4, mac: Mac, confirming_reply: bool) void {
     var expired: ?ArpWaitersTable.Entry = null;
-    defer if (expired) |*entry| entry.release(device);
+    defer if (expired) |*entry| {
+        ControlLog.event(.arp, iface, "wait_expired ip={f} packets={d}", .{ ControlLog.ip(ip), entry.len });
+        entry.release(device);
+    };
     const batch = blk: {
         table.mutex.lockUncancelable(table.io);
         defer table.mutex.unlock(table.io);
@@ -217,9 +225,13 @@ fn learn(device: NicApi, iface: IFace, table: *ArpTableModule.ArpTable, ip: IPv4
         }
         if (needs_reply and pending == null) return;
         table.cacheLocked(ip, mac);
-        break :blk pending orelse return;
+        break :blk pending;
     };
-    for (batch.buffers[0..batch.len]) |buffer| {
+    ControlLog.event(.arp, iface, "learned ip={f} mac={x} queued_packets={d}", .{
+        ControlLog.ip(ip), &mac, if (batch) |entry| entry.len else @as(usize, 0),
+    });
+    const pending = batch orelse return;
+    for (pending.buffers[0..pending.len]) |buffer| {
         buffer[0..mac.len].* = mac;
         device.transmit(buffer);
     }
@@ -230,8 +242,9 @@ pub fn queueForArpResolution(
     device: NicApi,
     key: ArpWaitersTable.Key,
 ) !void {
+    errdefer |err| ControlLog.event(.arp, key.iface, "wait_error ip={f} error={t}", .{ ControlLog.ip(key.ip), err });
     const joined_pending = try arp_waiters_table.appendIfPending(key, buffer);
-    if (joined_pending) return;
+    if (joined_pending) return ControlLog.event(.arp, key.iface, "wait_joined ip={f}", .{ControlLog.ip(key.ip)});
 
     const sender_ip = switch (key.iface) {
         .lan => lan_ip.*,
@@ -242,7 +255,10 @@ pub fn queueForArpResolution(
     const table = if (key.iface == .lan) lan_arp_table else wan_arp_table;
     arp_waiters_table.expire(device);
     var expired: ?ArpWaitersTable.Entry = null;
-    defer if (expired) |*entry| entry.release(device);
+    defer if (expired) |*entry| {
+        ControlLog.event(.arp, key.iface, "wait_expired ip={f} packets={d}", .{ ControlLog.ip(key.ip), entry.len });
+        entry.release(device);
+    };
     var should_send_request = false;
     const mac = blk: {
         table.mutex.lockUncancelable(table.io);
@@ -256,6 +272,7 @@ pub fn queueForArpResolution(
         buffer[0..6].* = resolved;
         return device.transmit(buffer);
     }
+    ControlLog.event(.arp, key.iface, "wait_{s} ip={f}", .{ if (should_send_request) "started" else "joined", ControlLog.ip(key.ip) });
     if (!should_send_request) return device.release(tx_buffer);
     device.transmit(tx_buffer);
 }

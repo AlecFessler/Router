@@ -1,5 +1,6 @@
 const std = @import("std");
 const Router = @import("router");
+const ControlLog = Router.Debug.ControlLog;
 
 const IPv4 = Router.Protocols.IPv4.IPv4;
 const Mac = Router.Protocols.Ethernet.Mac;
@@ -123,7 +124,10 @@ pub const DhcpTable = struct {
         };
     }
 
-    fn removeAtIndex(self: *DhcpTable, index: usize) void {
+    fn removeAtIndex(self: *DhcpTable, index: usize, comptime reason: @EnumLiteral()) void {
+        ControlLog.event(.dhcp, .lan, "lease_{t} ip={f} mac={x} previous={t}", .{
+            reason, ControlLog.ip(self.table.items(.ip)[index]), &self.table.items(.mac)[index], self.table.items(.state)[index],
+        });
         self.table.swapRemove(index);
     }
 
@@ -132,12 +136,13 @@ pub const DhcpTable = struct {
         client: Client,
         mac: Mac,
         ip: IPv4,
+        comptime reason: @EnumLiteral(),
     ) bool {
         const client_index = self.lookupByClient(client) orelse return false;
         if (!std.meta.eql(self.table.items(.mac)[client_index], mac)) return false;
         const found_entry_ip = self.table.items(.ip)[client_index];
         if (!std.meta.eql(found_entry_ip, ip)) return false;
-        self.removeAtIndex(client_index);
+        self.removeAtIndex(client_index, reason);
         return true;
     }
 
@@ -149,7 +154,7 @@ pub const DhcpTable = struct {
             if (!sameClient(item, client)) continue;
             if (self.isExpired(self.table.items(.deadline)[i])) {
                 const ip = self.table.items(.ip)[i];
-                self.removeAtIndex(i);
+                self.removeAtIndex(i, .expired);
                 self.ip_pool.appendAssumeCapacity(ip);
                 return null;
             }
@@ -165,7 +170,7 @@ pub const DhcpTable = struct {
         for (self.table.items(.ip), 0..) |item, i| {
             if (!std.meta.eql(item, ip)) continue;
             if (self.isExpired(self.table.items(.deadline)[i])) {
-                self.removeAtIndex(i);
+                self.removeAtIndex(i, .expired);
                 self.ip_pool.appendAssumeCapacity(ip);
                 return null;
             }
@@ -201,6 +206,9 @@ pub const DhcpTable = struct {
             .state = state,
             .deadline = now.addDuration(duration),
         });
+        ControlLog.event(.dhcp, .lan, "lease_{t} ip={f} mac={x} duration_s={d}", .{
+            state, ControlLog.ip(candidate_ip), &mac, duration.toSeconds(),
+        });
     }
 
     pub fn offer(
@@ -230,7 +238,7 @@ pub const DhcpTable = struct {
             for (self.table.items(.deadline), 0..) |deadline, index| {
                 if (self.isExpired(deadline)) {
                     const ip = self.table.items(.ip)[index];
-                    self.removeAtIndex(index);
+                    self.removeAtIndex(index, .expired);
                     self.ip_pool.appendAssumeCapacity(ip);
                     expired_ip = ip;
                     break;
@@ -251,7 +259,7 @@ pub const DhcpTable = struct {
             // of letting one client reserve the whole pool.
             if (oldest_offered) |index| {
                 const ip = self.table.items(.ip)[index];
-                self.removeAtIndex(index);
+                self.removeAtIndex(index, .evicted);
                 self.ip_pool.appendAssumeCapacity(ip);
                 break :pick ip;
             }
@@ -290,8 +298,12 @@ pub const DhcpTable = struct {
         if (!std.meta.eql(entry.ip, ip)) return error.InvalidIP;
         const now = std.Io.Timestamp.now(self.io, .boot);
         entry.deadline = now.addDuration(lease_duration);
+        const renewing = entry.state == .bound;
         entry.state = .bound;
         self.table.set(client_index, entry);
+        ControlLog.event(.dhcp, .lan, "lease_{s} ip={f} mac={x} duration_s={d}", .{
+            if (renewing) "renewed" else "bound", ControlLog.ip(ip), &mac, lease_duration.toSeconds(),
+        });
     }
 
     pub fn release(
@@ -300,8 +312,8 @@ pub const DhcpTable = struct {
         mac: Mac,
         ip: IPv4,
     ) void {
-        const removed = self.removeEntry(client, mac, ip);
-        if (!removed) return;
+        if (!self.removeEntry(client, mac, ip, .released))
+            return ControlLog.event(.dhcp, .lan, "release_ignored ip={f} mac={x}", .{ ControlLog.ip(ip), &mac });
         self.ip_pool.appendAssumeCapacity(ip);
     }
 
@@ -312,11 +324,12 @@ pub const DhcpTable = struct {
         ip: IPv4,
         vlan_tags: []const u8,
     ) void {
-        if (!self.removeEntry(client, mac, ip)) return;
+        if (!self.removeEntry(client, mac, ip, .declined))
+            return ControlLog.event(.dhcp, .lan, "decline_ignored ip={f} mac={x}", .{ ControlLog.ip(ip), &mac });
 
         const now = std.Io.Timestamp.now(self.io, .boot);
         const tags = self.alloc.dupe(u8, vlan_tags) catch blk: {
-            std.log.scoped(.dhcp).warn("Keeping declined IP {any} excluded: could not save VLAN tags", .{ip});
+            std.log.scoped(.dhcp).warn("iface=lan ip={f} keeping declined address excluded, could not save VLAN tags", .{ControlLog.ip(ip)});
             break :blk null;
         };
         self.excluded_ips.appendAssumeCapacity(.{
@@ -324,6 +337,7 @@ pub const DhcpTable = struct {
             .deadline = now.addDuration(.fromSeconds(initial_quarantine_seconds)),
             .vlan_tags = tags,
         });
+        ControlLog.event(.dhcp, .lan, "quarantined ip={f} seconds={d}", .{ ControlLog.ip(ip), initial_quarantine_seconds });
     }
 
     fn probeDelay(self: *DhcpTable, min_ms: u32) std.Io.Duration {
@@ -348,6 +362,7 @@ pub const DhcpTable = struct {
             if (entry.vlan_tags == null or !self.isExpired(entry.deadline)) continue;
             try self.armProbeTimer(self.probeDelay(0));
             self.reclaim = .{ .index = i };
+            ControlLog.event(.dhcp, .lan, "reclaim_started ip={f}", .{ControlLog.ip(entry.ip)});
             return;
         }
     }
@@ -361,6 +376,7 @@ pub const DhcpTable = struct {
             self.alloc.free(entry.vlan_tags.?);
             self.ip_pool.appendAssumeCapacity(entry.ip);
             self.reclaim = null;
+            ControlLog.event(.dhcp, .lan, "reclaimed ip={f}", .{ControlLog.ip(entry.ip)});
             return;
         }
 
@@ -380,8 +396,8 @@ pub const DhcpTable = struct {
         entry.deadline = std.Io.Timestamp.now(self.io, .boot).addDuration(.fromSeconds(entry.quarantine_seconds));
         self.probe_timer.cancel(self.io);
         self.reclaim = null;
-        std.log.scoped(.dhcp).warn("ARP conflict for {d}.{d}.{d}.{d} from {x}; quarantining for {d}s", .{
-            ip[0], ip[1], ip[2], ip[3], &mac, entry.quarantine_seconds,
+        std.log.scoped(.dhcp).warn("iface=lan arp_conflict ip={f} mac={x} quarantine_s={d}", .{
+            ControlLog.ip(ip), &mac, entry.quarantine_seconds,
         });
     }
 };

@@ -1,5 +1,6 @@
 .zig-cache/
 zig-out/
+/router-events.log
 tools/__pycache__/
 test_fixtures/**/*.csv
 test_fixtures/**/*.pcap

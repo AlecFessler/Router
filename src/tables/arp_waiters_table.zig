@@ -1,5 +1,6 @@
 const std = @import("std");
 const Router = @import("router");
+const ControlLog = Router.Debug.ControlLog;
 
 const IFace = Router.Nic.Api.IFace;
 const IPv4 = Router.Protocols.IPv4.IPv4;
@@ -66,8 +67,10 @@ pub const ArpWaitersTable = struct {
                 i += 1;
                 continue;
             }
+            const key = self.table.keys()[i];
             self.table.swapRemoveAt(i);
             self.mutex.unlock(self.io);
+            ControlLog.event(.arp, key.iface, "wait_expired ip={f} packets={d}", .{ ControlLog.ip(key.ip), entry.len });
             entry.release(device);
             self.mutex.lockUncancelable(self.io);
             i = 0; // Another worker may have moved a neighbor while the lock was released.
