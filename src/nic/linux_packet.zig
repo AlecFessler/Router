@@ -263,13 +263,21 @@ pub const Nic = struct {
 
         const n = @max(buffer.len, linux.ETH.ZLEN);
         @memset(frame.bytes[buffer.len..n], 0);
+        var retries_remaining: u8 = 3;
         while (true) {
             const rc = linux.sendto(port.fd, &frame.bytes, n, 0, null, 0);
             const err = linux.errno(rc);
             switch (err) {
                 .SUCCESS => if (rc != n) self.fail(iface, "short transmit", .IO),
                 .INTR => continue,
-                .AGAIN, .NOBUFS, .NETDOWN, .MSGSIZE => port.dropped(iface, @tagName(err)),
+                .AGAIN => {
+                    if (retries_remaining != 0) {
+                        retries_remaining -= 1;
+                        continue;
+                    }
+                    port.dropped(iface, @tagName(err));
+                },
+                .NOBUFS, .NETDOWN, .MSGSIZE => port.dropped(iface, @tagName(err)),
                 else => self.fail(iface, "transmit", err),
             }
             if (rc == n) ControlLog.frame(iface, .tx, buffer, "sent") else ControlLog.frame(iface, .tx_failed, buffer, if (err == .SUCCESS) "short_write" else @tagName(err));
