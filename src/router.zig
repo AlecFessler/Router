@@ -1,3 +1,4 @@
+pub const Allocators = @import("allocators/allocators.zig");
 pub const Config = @import("config.zig");
 pub const Debug = @import("debug/debug.zig");
 pub const Meta = @import("meta/meta.zig");
@@ -10,6 +11,7 @@ pub const Tables = @import("tables/tables.zig");
 pub const TestFixtures = @import("test_fixtures");
 
 test {
+    _ = Allocators.Buddy;
     _ = Config;
     _ = Debug.NetworkSimulation;
     _ = @import("debug/campaign.zig");

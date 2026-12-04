@@ -1,5 +1,6 @@
 const std = @import("std");
 const Router = @import("router");
+const Buddy = Router.Allocators.Buddy([]u8);
 const ControlLog = Router.Debug.ControlLog;
 
 const IFace = Router.Nic.Api.IFace;
@@ -7,7 +8,9 @@ const IPv4 = Router.Protocols.IPv4.IPv4;
 const NicApi = Router.Nic.Api.Api;
 
 pub const ArpWaitersTable = struct {
-    pub const MAX_WAITERS_PER_NEIGHBOR = 16;
+    pub const max_queue_capacity = 1024;
+    pub const queue_block_count = 2;
+    pub const buffer_capacity = max_queue_capacity * queue_block_count;
 
     pub const Key = struct {
         iface: IFace,
@@ -16,20 +19,21 @@ pub const ArpWaitersTable = struct {
 
     pub const Entry = struct {
         deadline: std.Io.Timestamp,
-        buffers: [MAX_WAITERS_PER_NEIGHBOR][]u8 = undefined,
-        len: usize = 0,
+        buffers: [][]u8,
+        len: usize = 1,
 
-        fn append(self: *Entry, buffer: []u8) !void {
-            if (self.len == MAX_WAITERS_PER_NEIGHBOR) return error.ArpWaitersFull;
+        fn append(self: *Entry, buddy: Buddy, buffer: []u8) !void {
+            if (self.len == self.buffers.len) {
+                self.buffers = buddy.resize(self.buffers, .double) orelse
+                    return error.ArpWaitersFull;
+            }
 
             self.buffers[self.len] = buffer;
             self.len += 1;
         }
-
-        pub fn release(self: *const Entry, device: NicApi) void {
-            for (self.buffers[0..self.len]) |buffer| device.release(buffer);
-        }
     };
+
+    buddy: Buddy,
 
     io: std.Io,
     timeout: std.Io.Duration,
@@ -43,7 +47,11 @@ pub const ArpWaitersTable = struct {
         capacity: usize,
         timeout: std.Io.Duration,
     ) !ArpWaitersTable {
+        const buddy = try Buddy.init(alloc, max_queue_capacity, queue_block_count);
+        errdefer buddy.deinit(alloc);
+
         var self: ArpWaitersTable = .{
+            .buddy = buddy,
             .io = io,
             .timeout = timeout,
             .capacity = capacity,
@@ -55,6 +63,7 @@ pub const ArpWaitersTable = struct {
     pub fn deinit(self: *ArpWaitersTable, alloc: std.mem.Allocator) void {
         std.debug.assert(self.table.count() == 0);
         self.table.deinit(alloc);
+        self.buddy.deinit(alloc);
     }
 
     pub fn expire(self: *ArpWaitersTable, device: NicApi) void {
@@ -71,16 +80,20 @@ pub const ArpWaitersTable = struct {
             self.table.swapRemoveAt(i);
             self.mutex.unlock(self.io);
             ControlLog.event(.arp, key.iface, "wait_expired ip={f} packets={d}", .{ ControlLog.ip(key.ip), entry.len });
-            entry.release(device);
+            for (entry.buffers[0..entry.len]) |buffer| device.release(buffer);
+            self.release(entry);
             self.mutex.lockUncancelable(self.io);
             i = 0; // Another worker may have moved a neighbor while the lock was released.
         }
         self.mutex.unlock(self.io);
     }
 
-    /// Both interface workers have stopped at teardown.
+    /// Call when the interface workers are stopped and the runtime is being reset.
     pub fn expireAll(self: *ArpWaitersTable, device: NicApi) void {
-        for (self.table.values()) |*entry| entry.release(device);
+        for (self.table.values()) |entry| {
+            for (entry.buffers[0..entry.len]) |buffer| device.release(buffer);
+            self.release(entry);
+        }
         self.table.clearRetainingCapacity();
     }
 
@@ -92,7 +105,7 @@ pub const ArpWaitersTable = struct {
         const now = std.Io.Timestamp.now(self.io, .boot);
         if (entry.deadline.durationTo(now).toNanoseconds() >= 0) return false;
 
-        try entry.append(buffer);
+        try entry.append(self.buddy, buffer);
         return true;
     }
 
@@ -109,7 +122,7 @@ pub const ArpWaitersTable = struct {
 
         if (self.table.getPtr(key)) |entry| {
             if (entry.deadline.durationTo(now).toNanoseconds() < 0) {
-                try entry.append(buffer);
+                try entry.append(self.buddy, buffer);
                 return false;
             }
             expired.* = entry.*;
@@ -118,13 +131,20 @@ pub const ArpWaitersTable = struct {
 
         if (self.table.count() == self.capacity) return error.ArpWaitersTableFull;
 
-        var entry: Entry = .{
+        const buffers = self.buddy.alloc(1) orelse return error.ArpWaitersFull;
+        buffers[0] = buffer;
+        self.table.putAssumeCapacityNoClobber(key, .{
             .deadline = now.addDuration(self.timeout),
-            .len = 1,
-        };
-        entry.buffers[0] = buffer;
-        self.table.putAssumeCapacityNoClobber(key, entry);
+            .buffers = buffers,
+        });
         return true;
+    }
+
+    pub fn release(self: *ArpWaitersTable, entry: Entry) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        self.buddy.free(entry.buffers);
     }
 
     pub fn take(self: *ArpWaitersTable, key: Key) ?Entry {
@@ -134,3 +154,36 @@ pub const ArpWaitersTable = struct {
         return removed.value;
     }
 };
+
+test "ARP queue grows past a production burst beside another neighbor and releases after handoff" {
+    const Key = ArpWaitersTable.Key;
+    const Entry = ArpWaitersTable.Entry;
+    const max_queue_capacity = ArpWaitersTable.max_queue_capacity;
+    var table = try ArpWaitersTable.init(std.testing.allocator, std.testing.io, 2, .fromSeconds(30));
+    defer table.deinit(std.testing.allocator);
+
+    const first: Key = .{ .iface = .lan, .ip = .{ 192, 168, 86, 42 } };
+    const second: Key = .{ .iface = .wan, .ip = .{ 192, 0, 2, 1 } };
+    var frames: [max_queue_capacity]u8 = undefined;
+    var other: [1]u8 = undefined;
+    var expired: ?Entry = null;
+    try std.testing.expect(try table.register(first, frames[0..1], &expired));
+    try std.testing.expect(try table.register(second, &other, &expired));
+    for (1..frames.len) |i| {
+        try std.testing.expect(try table.appendIfPending(first, frames[i..][0..1]));
+    }
+    try std.testing.expectError(error.ArpWaitersFull, table.appendIfPending(first, &other));
+
+    const resolved = table.take(first).?;
+    defer table.release(resolved);
+    try std.testing.expectEqual(frames.len, resolved.len);
+    for (resolved.buffers, 0..) |frame, i| {
+        try std.testing.expectEqual(frames[i..][0..1].ptr, frame.ptr);
+    }
+
+    const pending = table.take(second).?;
+    table.release(pending);
+    const available = table.buddy.alloc(max_queue_capacity).?;
+    defer table.buddy.free(available);
+    try std.testing.expect(table.buddy.alloc(max_queue_capacity) == null);
+}

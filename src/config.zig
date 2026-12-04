@@ -16,16 +16,10 @@ pub const Config = struct {
     arp_waiters_timeout_seconds: u32 = 2,
     fragment_timeout_seconds: u32 = 30,
 
-    pub const arp_handoff_buffers: usize = ArpWaitersTable.MAX_WAITERS_PER_NEIGHBOR;
     pub const transient_buffers: usize = 2; // the up to one rx and one tx buffer any handler path may hold
 
     pub fn fragmentBuffers(self: Config) !usize {
         return std.math.mul(usize, self.fragment_capacity, 16);
-    }
-
-    pub fn arpBuffers(self: Config) !usize {
-        const queued = try std.math.mul(usize, self.arp_waiters_capacity, 16);
-        return std.math.add(usize, queued, arp_handoff_buffers);
     }
 
     pub fn validate(self: Config) !void {
@@ -42,7 +36,7 @@ pub const Config = struct {
 
         const needed = try std.math.add(
             usize,
-            try std.math.add(usize, try self.fragmentBuffers(), try self.arpBuffers()),
+            try std.math.add(usize, try self.fragmentBuffers(), ArpWaitersTable.buffer_capacity),
             transient_buffers,
         );
         if (needed > self.lan_rx_buffer_count) return error.InsufficientLanRxBuffers;

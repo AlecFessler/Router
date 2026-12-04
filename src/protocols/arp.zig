@@ -204,9 +204,10 @@ pub fn handle(
 
 fn learn(device: NicApi, iface: IFace, table: *ArpTableModule.ArpTable, ip: IPv4, mac: Mac, confirming_reply: bool) void {
     var expired: ?ArpWaitersTable.Entry = null;
-    defer if (expired) |*entry| {
+    defer if (expired) |entry| {
         ControlLog.event(.arp, iface, "wait_expired ip={f} packets={d}", .{ ControlLog.ip(ip), entry.len });
-        entry.release(device);
+        for (entry.buffers[0..entry.len]) |frame| device.release(frame);
+        arp_waiters_table.release(entry);
     };
     const batch = blk: {
         table.mutex.lockUncancelable(table.io);
@@ -231,6 +232,8 @@ fn learn(device: NicApi, iface: IFace, table: *ArpTableModule.ArpTable, ip: IPv4
         ControlLog.ip(ip), &mac, if (batch) |entry| entry.len else @as(usize, 0),
     });
     const pending = batch orelse return;
+    defer arp_waiters_table.release(pending);
+
     for (pending.buffers[0..pending.len]) |buffer| {
         buffer[0..mac.len].* = mac;
         device.transmit(buffer);
@@ -255,9 +258,10 @@ pub fn queueForArpResolution(
     const table = if (key.iface == .lan) lan_arp_table else wan_arp_table;
     arp_waiters_table.expire(device);
     var expired: ?ArpWaitersTable.Entry = null;
-    defer if (expired) |*entry| {
+    defer if (expired) |entry| {
         ControlLog.event(.arp, key.iface, "wait_expired ip={f} packets={d}", .{ ControlLog.ip(key.ip), entry.len });
-        entry.release(device);
+        for (entry.buffers[0..entry.len]) |frame| device.release(frame);
+        arp_waiters_table.release(entry);
     };
     var should_send_request = false;
     const mac = blk: {
