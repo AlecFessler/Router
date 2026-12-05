@@ -203,10 +203,13 @@ fn deliver(peer: *Sim.Peer, alloc: std.mem.Allocator, job: Sim.Job, gateway_mac:
 
 fn checkLan(self: *const @This(), net: *const Sim.Network) !void {
     const table = &State.dhcp_table;
-    if (table.table.len != 252 or table.ip_pool.items.len != 1 or !std.meta.eql(table.ip_pool.items[0], IPv4{ 192, 168, 86, 2 })) return error.WanNakChangedLanPool;
+    if (table.count(.bound) != 252 or
+        table.table.items(.state)[table.slot(.{ 192, 168, 86, 2 }).?] != .unassigned)
+        return error.WanNakChangedLanPool;
     var seen = std.StaticBitSet(256).initEmpty();
     for (0..table.table.len) |i| {
         const e = table.table.get(i);
+        if (e.state == .unassigned) continue;
         const h = e.ip[3];
         const mac = [6]u8{ 2, 1, 0, 0, 0, h };
         if (h < 3 or h == 255 or seen.isSet(h) or !std.mem.eql(u8, e.ip[0..3], Sim.lan[0..3]) or !std.meta.eql(e.mac, mac) or

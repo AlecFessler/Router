@@ -106,8 +106,20 @@ grep -q 'arp iface=wan learned ip=198.51.100.1 ' "$events"
 
 "$binary" lan wan >>router.log 2>&1 & router=$!
 until [ "$(grep -c ' cutover start ' "$events")" -eq 2 ]; do sleep 0.05; done
+
+# A third client asks for the original phone's address before the phone renews.
+saved_phone_ip=$(cat phone.lease)
+lan ip link add link phone name newcomer type macvlan mode bridge
+lan ip link set newcomer up
+lan busybox udhcpc -f -q -n -t 5 -T 1 -i newcomer -r "$saved_phone_ip" -s "$work/lease-hook"
+test "$(cat newcomer.lease)" != "$saved_phone_ip"
+lan busybox udhcpc -f -q -n -t 5 -T 1 -i phone -r "$saved_phone_ip" -s "$work/lease-hook"
+test "$(cat phone.lease)" = "$saved_phone_ip"
+until [ "$(grep -c 'dhcp iface=wan lease_bound ' "$events")" -ge 2 ]; do sleep 0.05; done
+lan ping -4 -c 1 -W 1 198.51.100.1
+
 kill -TERM "$router"
 wait "$router"
 test "$(grep -c ' cutover stop$' "$events")" -eq 2
-echo 'WAN renewal, LAN leases, ARP, DNS, IPv4 NAT and the live event log passed.'
+echo 'WAN renewal, LAN leases, ARP, DNS, IPv4 NAT, the live event log and LAN lease recovery passed.'
 NETNS

@@ -91,6 +91,199 @@ test "REQ-02 two LAN clients receive distinct usable leases and a client renews"
     }
 }
 
+var probe_ms: i64 = 0;
+
+fn probeClock(_: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+    return if (clock == .boot)
+        .fromNanoseconds(@as(i96, probe_ms) * std.time.ns_per_ms)
+    else
+        std.Io.Timestamp.now(io, clock);
+}
+
+test "LAN DHCP probes before offering and syncs before acknowledging a lease" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    defer State.closePersistent();
+    var vtable = io.vtable.*;
+    vtable.now = probeClock;
+    const probe_io: std.Io = .{ .vtable = &vtable, .userdata = io.userdata };
+    probe_ms = 0;
+    var h = try f.H.init(alloc, probe_io, .{ .dhcp_pool = &.{f.client} });
+    defer h.deinit();
+    const table = &State.dhcp_table;
+    const nic = h.nic.api();
+    try State.loadPersistent(tmp.dir, nic.macAddress(.lan));
+    const store = &table.lease_store.?;
+    const discover = try f.fixtures.DhcpClient.frame(alloc, f.cm, .{
+        .message_type = 1,
+        .xid = 51,
+        .broadcast_flag = true,
+    });
+    defer alloc.free(discover);
+    const slot = table.slot(f.client).?;
+    try expect(table.table.items(.state)[slot] == .unassigned);
+    try f.inject(&h, .lan, discover);
+    try expect(table.table.items(.state)[slot] == .probing);
+    try eq(@as(usize, 0), h.txCount());
+
+    try f.D.tickLan(nic);
+    try eq(@as(usize, 1), h.txCount());
+    const arp_frame = try f.Eth.parse(h.txAt(0).bytes);
+    const arp = try R.Protocols.Arp.parse(arp_frame.get(.payload));
+    try eq([4]u8{ 0, 0, 0, 0 }, arp.get(.sender_ip));
+    try eq(f.client, arp.get(.target_ip));
+
+    probe_ms = 999;
+    try f.D.tickLan(nic);
+    try eq(@as(usize, 1), h.txCount());
+    probe_ms = 1000;
+    try f.D.tickLan(nic);
+    try expect(table.table.items(.state)[slot] == .offered);
+    const address = (try f.message(&h, .lan, .offer)).get(.your_ip);
+    try eq(f.client, address);
+    const request = try f.fixtures.DhcpClient.frame(alloc, f.cm, .{
+        .message_type = 3,
+        .xid = 51,
+        .requested_ip = address,
+        .server_id = State.lan_ip,
+    });
+    defer alloc.free(request);
+
+    h.nic.resetLogs();
+    store.failed = true;
+    try f.inject(&h, .lan, request);
+    try eq(@as(usize, 1), h.errorCount());
+    try eq(@as(usize, 0), h.txCount());
+    try eq(null, try store.read(address));
+    try expect(table.table.items(.state)[slot] == .offered);
+
+    store.failed = false;
+    try f.inject(&h, .lan, request);
+    try eq(address, (try f.message(&h, .lan, .ack)).get(.your_ip));
+    try expect(table.table.items(.state)[slot] == .bound);
+    try eq(f.cm, table.table.items(.last_owner)[slot]);
+    h.nic.resetLogs();
+    try f.inject(&h, .lan, request);
+    try eq(@as(usize, 1), h.txCount());
+    try eq(address, (try f.message(&h, .lan, .ack)).get(.your_ip));
+
+    const saved = (try store.read(address)).?;
+    try eq(f.cm, saved.last_owner);
+    try expect(saved.deadline_ms > std.Io.Timestamp.now(io, .real).toMilliseconds());
+}
+
+test "a LAN probe conflict quarantines its slot and a fresh REQUEST cannot skip probing" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    defer State.closePersistent();
+    var vtable = io.vtable.*;
+    vtable.now = probeClock;
+    const probe_io: std.Io = .{ .vtable = &vtable, .userdata = io.userdata };
+    probe_ms = 0;
+    const alternate: [4]u8 = .{ 192, 168, 86, 43 };
+    var h = try f.H.init(alloc, probe_io, .{ .dhcp_pool = &.{ f.client, alternate } });
+    defer h.deinit();
+    const table = &State.dhcp_table;
+    const nic = h.nic.api();
+    try State.loadPersistent(tmp.dir, nic.macAddress(.lan));
+
+    const tags: []const f.P.VlanTag = &.{.{ .vid = 37 }};
+    const discover = try f.fixtures.DhcpClient.frame(alloc, f.cm, .{
+        .message_type = 1,
+        .xid = 52,
+        .vlan_tags = tags,
+    });
+    defer alloc.free(discover);
+    try f.inject(&h, .lan, discover);
+    try f.D.tickLan(nic);
+    const slot = table.slot(f.client).?;
+    const conflict: f.P.ArpOpts = .{
+        .sender_mac = f.gm,
+        .sender_ip = f.client,
+        .target_ip = f.peer,
+    };
+    try f.arpFrame(&h, .lan, .{ .vid = 38 }, conflict);
+    try expect(table.table.items(.state)[slot] == .probing);
+    try f.arpFrame(&h, .lan, tags[0], conflict);
+    try expect(table.table.items(.state)[slot] == .quarantined);
+    try expect((try table.lease_store.?.read(f.client)).?.kind == .quarantine_vlan);
+
+    h.nic.resetLogs();
+    const request = try f.fixtures.DhcpClient.frame(alloc, f.cm, .{
+        .message_type = 3,
+        .xid = 53,
+        .requested_ip = alternate,
+        .server_id = State.lan_ip,
+        .vlan_tags = tags,
+    });
+    defer alloc.free(request);
+    try f.inject(&h, .lan, request);
+    try eq(@as(usize, 0), h.txCount());
+    const alternate_slot = table.slot(alternate).?;
+    try expect(table.table.items(.state)[alternate_slot] == .probing);
+    try f.D.tickLan(nic);
+    try eq(@as(usize, 1), h.txCount());
+    const arp_frame = try f.Eth.parse(h.txAt(0).bytes);
+    const arp = try R.Protocols.Arp.parse(arp_frame.get(.payload));
+    try eq(alternate, arp.get(.target_ip));
+
+    probe_ms = 1000;
+    try f.D.tickLan(nic);
+    try eq(@as(usize, 2), h.txCount());
+    const ack = try f.message(&h, .lan, .ack);
+    try eq(@as(u32, 53), ack.get(.xid));
+    try eq(alternate, ack.get(.your_ip));
+    try expect(table.table.items(.state)[alternate_slot] == .bound);
+    try expect(table.table.items(.state)[slot] == .quarantined);
+    try eq(@as(usize, 2), table.table.len);
+}
+
+test "LAN DHCP checks a different VLAN before acknowledging a pending offer" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    defer State.closePersistent();
+    var vtable = io.vtable.*;
+    vtable.now = probeClock;
+    const probe_io: std.Io = .{ .vtable = &vtable, .userdata = io.userdata };
+    probe_ms = 0;
+    var h = try f.H.init(alloc, probe_io, .{ .dhcp_pool = &.{f.client} });
+    defer h.deinit();
+    const nic = h.nic.api();
+    try State.loadPersistent(tmp.dir, nic.macAddress(.lan));
+
+    const discover = try f.fixtures.DhcpClient.frame(alloc, f.cm, .{
+        .message_type = 1,
+        .xid = 54,
+        .vlan_tags = &.{.{ .vid = 37 }},
+    });
+    defer alloc.free(discover);
+    try f.inject(&h, .lan, discover);
+    try f.D.tickLan(nic);
+    probe_ms = 1000;
+    try f.D.tickLan(nic);
+    try eq(f.client, (try f.message(&h, .lan, .offer)).get(.your_ip));
+
+    h.nic.resetLogs();
+    const request = try f.fixtures.DhcpClient.frame(alloc, f.cm, .{
+        .message_type = 3,
+        .xid = 54,
+        .requested_ip = f.client,
+        .server_id = State.lan_ip,
+        .vlan_tags = &.{.{ .vid = 38 }},
+    });
+    defer alloc.free(request);
+    try f.inject(&h, .lan, request);
+    try eq(@as(usize, 0), h.txCount());
+    try f.D.tickLan(nic);
+    const frame = try f.Eth.parse(h.txAt(0).bytes);
+    try eq(f.Eth.Ethertype.arp, frame.get(.ethertype));
+    try std.testing.expectEqualSlices(u8, &.{ 0x81, 0, 0, 38 }, frame.get(.vlan_tags));
+
+    probe_ms = 2000;
+    try f.D.tickLan(nic);
+    try eq(f.client, (try f.message(&h, .lan, .ack)).get(.your_ip));
+}
+
 test "REQ-03 answer local ARP and resolve a cold WAN next hop before forwarding" {
     var h = try f.H.init(alloc, io, .{ .wan_lease = f.activeLease() });
     defer h.deinit();

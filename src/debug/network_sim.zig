@@ -889,17 +889,18 @@ pub const Peer = struct {
             const nat = &State.nat_table;
             const bound = table.lookupByIp(host) orelse return error.MissingLanLease;
             if (table.table.get(bound).state != .bound) return error.WrongLeaseState;
-            const pool_before = table.ip_pool.items.len;
+            const pool_before = table.count(.unassigned);
             const expected_nat = try AfterLeaseRemoval.predict(self.network, &State.nat_table, host);
             defer self.network.mock.alloc.free(expected_nat.survivors);
 
             try self.inject(try Fixtures.DhcpClient.frame(alloc, mac, .{ .message_type = 7, .ciaddr = host }));
             try self.count(0);
-            for (table.table.items(.ip)) |ip| if (std.meta.eql(ip, host)) return error.StaleReleasedAddress;
-            if (table.ip_pool.items.len != pool_before + 1 or State.lan_arp_table.indexOfValue(.ip, host) != null) return error.StaleReleasedAddress;
-            for (table.ip_pool.items) |ip| {
-                if (std.meta.eql(ip, host)) break;
-            } else return error.AddressNotReturned;
+            const entry = table.table.get(bound);
+            if (entry.state != .unassigned or
+                !std.meta.eql(entry.last_owner, mac) or
+                table.count(.unassigned) != pool_before + 1 or
+                State.lan_arp_table.indexOfValue(.ip, host) != null)
+                return error.StaleReleasedAddress;
 
             try expected_nat.check(nat);
             self.network.used = expected_nat.used;
@@ -1006,7 +1007,7 @@ pub const Peer = struct {
             defer self.network.mock.alloc.free(expected_nat.survivors);
             try self.inject(try Fixtures.DhcpClient.frame(alloc, mac, .{ .message_type = 4, .requested_ip = host, .server_id = lan }));
             try self.count(0);
-            if (table.lookupByIp(host) != null or table.excluded_ips.items.len != 1 or
+            if (table.lookupByIp(host) != null or table.count(.quarantined) != 1 or
                 State.lan_arp_table.lookup(host) != null) return error.DeclineDidNotQuarantine;
             try expected_nat.check(&State.nat_table);
             self.network.used = expected_nat.used;
@@ -1341,8 +1342,8 @@ pub const ClientTurn = struct {
         const table = &State.dhcp_table;
         const client_id = [1]u8{1} ++ self.mac();
         const xid = @as(u32, if (client.lease == .bound) 0x20000 else 0x10000) + self.id;
-        const count = table.table.len;
-        const available = table.ip_pool.items.len;
+        const count = table.assignedCount();
+        const available = table.count(.unassigned);
         const neighbor = State.lan_arp_table.lookup(self.host());
         try self.peer.inject(try Fixtures.DhcpClient.frame(self.alloc, self.mac(), .{
             .message_type = 3,
@@ -1363,7 +1364,7 @@ pub const ClientTurn = struct {
             try self.peer.expectDrop();
             if (table.lookupByIp(self.host()) != null or table.lookupByClient(.{ .id = &client_id }) != null) return error.UnexpectedRememberedLease;
         }
-        if (table.table.len != count or table.ip_pool.items.len != available or
+        if (table.assignedCount() != count or table.count(.unassigned) != available or
             !std.meta.eql(neighbor, State.lan_arp_table.lookup(self.host()))) return error.WrongLeaseState;
     }
 
@@ -1711,10 +1712,11 @@ pub const Network = struct {
             !std.meta.eql(lease.rebinding_deadline, self.started.addDuration(.fromSeconds(3150))) or
             !std.meta.eql(lease.expiration_deadline, self.started.addDuration(.fromSeconds(3600)))) return error.WrongWanLease;
         const dhcp = &State.dhcp_table;
-        if (State.wan_transaction != null or dhcp.reclaim != null or dhcp.table.len != 16 or
-            dhcp.ip_pool.items.len != 237 or dhcp.excluded_ips.items.len != 0) return error.WrongLeaseState;
+        if (State.wan_transaction != null or dhcp.reclaim != null or dhcp.count(.bound) != 16 or
+            dhcp.count(.unassigned) != 237 or dhcp.table.len != 253) return error.WrongLeaseState;
         var available = std.StaticBitSet(256).initEmpty();
-        for (dhcp.ip_pool.items) |ip| {
+        for (dhcp.table.items(.ip), dhcp.table.items(.state)) |ip, state| {
+            if (state != .unassigned) continue;
             if (!std.mem.eql(u8, ip[0..3], lan[0..3]) or ip[3] < 18 or ip[3] == 255 or available.isSet(ip[3])) return error.WrongLeasePool;
             available.set(ip[3]);
         }
@@ -1726,6 +1728,7 @@ pub const Network = struct {
         var seen = std.StaticBitSet(16).initEmpty();
         for (0..dhcp.table.len) |i| {
             const entry = dhcp.table.get(i);
+            if (entry.state == .unassigned) continue;
             if (!std.mem.eql(u8, entry.ip[0..3], lan[0..3]) or entry.ip[3] < 2 or entry.ip[3] > 17 or
                 entry.state != .bound or !std.meta.eql(entry.deadline, self.clients[entry.ip[3] - 2].lease_deadline)) return error.WrongLeaseState;
             const mac: Mac = .{ 2, 1, 0, 0, 0, entry.ip[3] };

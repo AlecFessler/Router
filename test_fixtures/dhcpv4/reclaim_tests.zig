@@ -26,12 +26,12 @@ fn startReclaim(h: *f.H) !void {
     try eq(f.client, (try f.message(h, .lan, .offer)).get(.your_ip));
     try dhcp(h, f.cm, .{ .message_type = 4, .requested_ip = f.client, .server_id = Router.State.lan_ip });
     h.nic.resetLogs();
-    try eq(1, table.excluded_ips.items.len);
+    try eq(1, table.count(.quarantined));
 
     try dhcp(h, next_mac, discover);
     try expect(table.reclaim == null);
     try eq(0, h.txCount());
-    table.excluded_ips.items[0].deadline = .zero;
+    table.table.items(.deadline)[table.slot(f.client).?] = .zero;
     try dhcp(h, next_mac, discover);
     try expect(table.reclaim != null);
     try dhcp(h, next_mac, discover);
@@ -55,7 +55,7 @@ test "DHCP reclaim emits three spaced LAN probes and waits before offering the d
             else => 2000,
         };
         try expect(last_dispatch.durationTo(now).toMilliseconds() >= min_ms);
-        try eq(0, table.ip_pool.items.len);
+        try eq(0, table.count(.unassigned));
         try eq(i, h.txCount());
         last_dispatch = now;
         try table.tickReclaim(h.nic.api());
@@ -76,7 +76,7 @@ test "DHCP reclaim emits three spaced LAN probes and waits before offering the d
     }
 
     try eq(3, h.txCount());
-    try eq(0, table.excluded_ips.items.len);
+    try eq(0, table.count(.quarantined));
     try expect(table.reclaim == null);
     try dhcp(&h, next_mac, .{ .message_type = 1, .broadcast_flag = true });
     try eq(f.client, (try f.message(&h, .lan, .offer)).get(.your_ip));
@@ -111,8 +111,8 @@ test "LAN ARP claims and competing probes cancel queued DHCP reclaim work" {
         try expect(table.reclaim == null);
         try table.tickReclaim(h.nic.api());
         try eq(probes_sent, h.txCount());
-        try eq(0, table.ip_pool.items.len);
-        try eq(1200, table.excluded_ips.items[0].quarantine_seconds);
+        try eq(0, table.count(.unassigned));
+        try eq(1200, table.table.items(.quarantine)[table.slot(f.client).?].?.quarantine_seconds);
         try dhcp(&h, next_mac, .{ .message_type = 1, .broadcast_flag = true });
         try eq(probes_sent, h.txCount());
         try expect(table.reclaim == null);

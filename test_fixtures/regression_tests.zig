@@ -258,6 +258,7 @@ pub const Harness = struct {
             }
         }
         State.dhcp_table = try DhcpTable.init(alloc, io, ip_pool);
+        ip_pool = .empty;
         self.ready.dhcp = true;
 
         State.nat_table = try NatTable.init(alloc, io, options.nat_capacity);
@@ -1071,7 +1072,7 @@ test "a DHCPDECLINE from a different client MAC must not delete another client's
     // Sanity: the victim's lease is bound to the victim's address.
     try std.testing.expect(State.dhcp_table.lookupByIp(victim_ip) != null);
     try std.testing.expect(State.dhcp_table.lookupByClient(.{ .id = victim_id }) != null);
-    try std.testing.expectEqual(@as(usize, 0), State.dhcp_table.excluded_ips.items.len);
+    try std.testing.expectEqual(@as(usize, 0), State.dhcp_table.count(.quarantined));
 
     // Attack: a different MAC sends DHCPDECLINE while claiming the victim's
     // client identifier and address. A lease is bound to both the client id and
@@ -1090,7 +1091,7 @@ test "a DHCPDECLINE from a different client MAC must not delete another client's
     // The victim must still own its lease and the address must remain usable.
     try std.testing.expect(State.dhcp_table.lookupByClient(.{ .id = victim_id }) != null);
     try std.testing.expect(State.dhcp_table.lookupByIp(victim_ip) != null);
-    try std.testing.expectEqual(@as(usize, 0), State.dhcp_table.excluded_ips.items.len);
+    try std.testing.expectEqual(@as(usize, 0), State.dhcp_table.count(.quarantined));
 }
 
 test "a DHCPDECLINE with a spoofed chaddr from another Ethernet source must be rejected" {
@@ -1147,7 +1148,7 @@ test "a DHCPDECLINE with a spoofed chaddr from another Ethernet source must be r
 
     try std.testing.expect(State.dhcp_table.lookupByClient(.{ .id = victim_id }) != null);
     try std.testing.expect(State.dhcp_table.lookupByIp(victim_ip) != null);
-    try std.testing.expectEqual(@as(usize, 0), State.dhcp_table.excluded_ips.items.len);
+    try std.testing.expectEqual(@as(usize, 0), State.dhcp_table.count(.quarantined));
 }
 
 const wan_lease_ip: IPv4 = .{ 203, 0, 113, 50 };
@@ -2847,7 +2848,7 @@ test "one L2 client cannot reserve the whole DHCP pool with distinct client iden
         try h.inject(.lan, discover);
         _ = h.runAll(.lan);
     }
-    try std.testing.expectEqual(@as(usize, 0), State.dhcp_table.ip_pool.items.len);
+    try std.testing.expectEqual(@as(usize, 0), State.dhcp_table.count(.unassigned));
 
     // A legitimate client on the same segment now asks for an address. The
     // router must not let one L2 client deny DHCP service to the whole LAN.

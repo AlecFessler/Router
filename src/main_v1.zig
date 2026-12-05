@@ -14,6 +14,7 @@ const loadConfig = Router.Config.load;
 const Runtime = Router.Runtime;
 const State = Router.State;
 const ViewStack = Router.Protocols.ViewStack;
+const tickLan = Router.Protocols.DHCPv4.tickLan;
 const tickWan = Router.Protocols.DHCPv4.tickWan;
 
 var stopping = std.atomic.Value(bool).init(false);
@@ -38,7 +39,9 @@ fn run(io: std.Io, sockets: *PacketNic, iface: IFace) void {
                     State.arp_waiters_table.expire(nic);
                     tickWan(io, nic) catch |err| std.log.scoped(.dhcp).warn("iface=wan tick_error={t}", .{err});
                 },
-                .lan => State.dhcp_table.tickReclaim(nic) catch |err| std.log.scoped(.dhcp).warn("iface=lan reclaim_error={t}", .{err}),
+                .lan => tickLan(nic) catch |err| {
+                    std.log.scoped(.dhcp).warn("iface=lan tick_error={t}", .{err});
+                },
             }
         }
 
@@ -78,8 +81,10 @@ pub fn main(init: std.process.Init) !void {
 
     Router.Debug.Cli.enabled = false;
     const nic = sockets.api();
+    defer State.closePersistent();
     try Runtime.setup(cfg, init.gpa, init.io, nic, .{ 192, 168, 86, 1 }, .{ 255, 255, 255, 0 });
     defer Runtime.teardown(init.gpa, nic);
+    try State.loadPersistent(.cwd(), nic.macAddress(.lan));
 
     ControlLog.open() catch |err| {
         std.log.err("opening " ++ ControlLog.filename ++ ": {t}", .{err});

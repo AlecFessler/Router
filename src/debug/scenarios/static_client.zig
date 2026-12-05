@@ -93,7 +93,10 @@ pub fn step(self: *@This(), peer: *Sim.Peer, phase: Sim.Scenarios.Lifecycle) !vo
     }
     const bound: usize = @intFromBool(phase != .static_inform);
     if (bound != 0) try job.checkUdpMapping(self.generation, self.deadline, &.{.{ .ip = job.remote, .port = 53 }});
-    if (nat.inside.count() != self.mapping_count + bound or nat.outside.count() != self.mapping_count + bound or
-        nat.next_generation != self.generation + bound or State.dhcp_table.reclaim != null or State.dhcp_table.excluded_ips.items.len != 0)
+    if (nat.inside.count() != self.mapping_count + bound or
+        nat.outside.count() != self.mapping_count + bound or
+        nat.next_generation != self.generation + bound or
+        State.dhcp_table.reclaim != null or
+        State.dhcp_table.count(.quarantined) != 0)
         return error.WrongStaticHostState;
 }

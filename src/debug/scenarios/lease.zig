@@ -86,10 +86,10 @@ pub const JoiningClients = struct {
         }));
         try peer.expectDrop();
         const table = &State.dhcp_table;
-        if (table.table.len != 0 or table.ip_pool.items.len != 253 or table.excluded_ips.items.len != 0 or
+        if (table.table.len != 253 or table.count(.unassigned) != 253 or
             State.lan_arp_table.table.len != 0) return error.ForeignServerSelectionChangedState;
         var seen = std.StaticBitSet(256).initEmpty();
-        for (table.ip_pool.items) |addr| {
+        for (table.table.items(.ip)) |addr| {
             if (!std.mem.eql(u8, addr[0..3], Sim.lan[0..3]) or addr[3] < 2 or addr[3] == 255 or
                 seen.isSet(addr[3])) return error.ForeignServerSelectionChangedState;
             seen.set(addr[3]);
@@ -178,7 +178,9 @@ pub const JoiningClients = struct {
                     try peer.inject(try Sim.arp(alloc, guest.mac, address, address, null));
                     try peer.expectDrop();
                     try self.checkLeases(peer.network);
-                    if (State.dhcp_table.reclaim != null or State.dhcp_table.excluded_ips.items.len != 0) return error.GuestAnnouncementTreatedAsConflict;
+                    if (State.dhcp_table.reclaim != null or
+                        State.dhcp_table.count(.quarantined) != 0)
+                        return error.GuestAnnouncementTreatedAsConflict;
                     if (State.lan_arp_table.indexOfValue(.ip, address)) |index| {
                         if (!std.meta.eql(State.lan_arp_table.table.items(.mac)[index], guest.mac)) return error.WrongGuestNeighbor;
                     }
@@ -263,9 +265,12 @@ pub const JoiningClients = struct {
             if (entry.state == .offered and (State.lan_arp_table.indexOfValue(.ip, ip) != null or
                 State.nat_table.inside.contains(guest.key(false)))) return error.GuestUsedUnboundLease;
         };
-        if (table.table.len != count or table.ip_pool.items.len != 253 - count) return error.WrongGuestLeasePool;
+        if (table.assignedCount() != count or
+            table.count(.unassigned) != 253 - count)
+            return error.WrongGuestLeasePool;
         var seen = std.StaticBitSet(256).initEmpty();
-        for (table.ip_pool.items) |ip| {
+        for (table.table.items(.ip), table.table.items(.state)) |ip, state| {
+            if (state != .unassigned) continue;
             if (!self.available(ip) or seen.isSet(ip[3])) return error.WrongGuestLeasePool;
             seen.set(ip[3]);
         }
@@ -324,8 +329,12 @@ pub fn reclaim(peer: *Sim.Peer, alloc: std.mem.Allocator, step: Lifecycle, ip: I
         else => try peer.count(0),
     }
     if (step == .reoffer) {
-        if (table.reclaim != null or table.excluded_ips.items.len != 0 or table.ip_pool.items.len != 1 or
-            !std.meta.eql(table.ip_pool.items[0], ip) or table.lookupByIp(ip) != null) return error.WrongReclaimState;
+        if (table.reclaim != null or
+            table.count(.quarantined) != 0 or
+            table.count(.unassigned) != 1 or
+            table.table.items(.state)[table.slot(ip).?] != .unassigned or
+            table.lookupByIp(ip) != null)
+            return error.WrongReclaimState;
         const now = std.Io.Timestamp.now(peer.network.io, .boot);
         for ([2]bool{ false, true }) |request| {
             try peer.inject(try Dhcp.frame(alloc, mac, .{
@@ -338,7 +347,9 @@ pub fn reclaim(peer: *Sim.Peer, alloc: std.mem.Allocator, step: Lifecycle, ip: I
             _ = try peer.dhcp(if (request) .ack else .offer, .{ .xid = 741 }, mac, ip);
             const index = table.lookupByIp(ip) orelse return error.MissingReclaimedLease;
             const entry = table.table.get(index);
-            if (!std.meta.eql(entry.mac, mac) or table.lookupByClient(.{ .mac = mac }) != index or table.ip_pool.items.len != 0 or
+            if (!std.meta.eql(entry.mac, mac) or
+                table.lookupByClient(.{ .mac = mac }) != index or
+                table.count(.unassigned) != 0 or
                 entry.state != @as(LeaseState, if (request) .bound else .offered) or
                 !std.meta.eql(entry.deadline, now.addDuration(.fromSeconds(if (request) 86400 else 30)))) return error.WrongReclaimedLease;
         }
@@ -362,7 +373,14 @@ pub fn reclaim(peer: *Sim.Peer, alloc: std.mem.Allocator, step: Lifecycle, ip: I
         .third_probe, .before_reoffer => 3,
         else => unreachable,
     };
-    const actual: ?u2 = if (table.reclaim) |probe| probe.probes_sent else null;
-    if (sent != actual or table.excluded_ips.items.len != 1 or !std.meta.eql(table.excluded_ips.items[0].ip, ip) or
-        table.ip_pool.items.len != 0 or table.lookupByIp(ip) != null) return error.WrongReclaimState;
+    const actual: ?u2 = if (table.reclaim) |index|
+        table.table.items(.quarantine)[index].?.probes_sent
+    else
+        null;
+    if (sent != actual or
+        table.count(.quarantined) != 1 or
+        table.table.items(.state)[table.slot(ip).?] != .quarantined or
+        table.count(.unassigned) != 0 or
+        table.lookupByIp(ip) != null)
+        return error.WrongReclaimState;
 }

@@ -1,8 +1,13 @@
 const std = @import("std");
 
+const version: std.SemanticVersion = .{ .major = 1, .minor = 0, .patch = 3 };
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+
+    const print_version = b.addSystemCommand(&.{ "printf", "%s\n", b.fmt("{f}", .{version}) });
+    b.step("version", "Print the router release version").dependOn(&print_version.step);
 
     const campaign = b.option([]const u8, "sim-campaign", "Working directory for the foreground coverage campaign");
     const router, const test_fixtures = modules(b, target, optimize, null, null);
@@ -21,6 +26,7 @@ pub fn build(b: *std.Build) void {
     if (target.result.os.tag == .linux) {
         const v1 = b.addExecutable(.{
             .name = "router-v1",
+            .version = version,
             .root_module = b.createModule(.{
                 .root_source_file = b.path("src/main_v1.zig"),
                 .target = target,

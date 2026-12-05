@@ -1,0 +1,135 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+
+dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+service=router-v1-trial.service
+holder=router-v1-netns.service
+old=$dir/router-v1.0.2
+new=$dir/router-v1.0.3
+python=/home/alec/router-readiness/python/bin/python3
+config=$dir/config.json
+log=$dir/router-events.log
+ports=(enp1s0f1 enp1s0f0)
+args=("${ports[@]}" "$config" dns-port)
+
+die() { echo "$*" >&2; exit 1; }
+
+if [[ $# -eq 0 ]]; then
+    exec sudo systemd-run --wait --collect --service-type=exec --unit=router-v1.0.3-switch \
+        "$dir/deploy-v1.0.3" --worker
+fi
+[[ $# -eq 1 && $1 == --worker && $EUID == 0 ]] || die "Run deploy-v1.0.3 without arguments."
+
+exec 9>/run/lock/router-v1-trial.lock
+flock -n 9 || die "Another router switch is in progress."
+
+cd "$dir"
+sha256sum --quiet -c router-v1.0.3.sha256
+[[ -x $old && -x $new && -x $python && -r $config && -x ./busybox &&
+    -r import-v1.0.2-state.py && -r lan-egress-gate.py ]] ||
+    die "Expected both router binaries, the live config, the handoff tools, Python and BusyBox."
+
+# Exercise the candidate on this CPU and require the DNS-enabled build.
+probe_status=0
+probe_output=$(runuser -u alec -- "$new" 2>&1) || probe_status=$?
+if [[ $probe_status != 1 || $probe_output != *"Usage: router-v1 <lan-interface> <wan-interface> [config.json [dns-interface]]"* ]]; then
+    die "v1.0.3 failed its startup check (exit $probe_status): $probe_output"
+fi
+systemctl is-active --quiet router-dns.service || die "Expected the live DNS service."
+systemctl is-active --quiet "$holder" || die "Expected the live router network namespace."
+systemctl is-active --quiet "$service" || die "Expected the live v1.0.2 router."
+
+old_pid=$(systemctl show -p MainPID --value "$service")
+holder_pid=$(systemctl show -p MainPID --value "$holder")
+namespace=/proc/$holder_pid/ns/net
+[[ -e $namespace && $(systemctl show -p NetworkNamespacePath --value "$service") == "$namespace" ]] ||
+    die "The router network namespace changed."
+cmp -s "/proc/$old_pid/cmdline" <(printf '%s\0' "$old" "${args[@]}") ||
+    die "The running router does not match the expected v1.0.2 command."
+cmp -s "/proc/$old_pid/exe" "$old" ||
+    die "The on-disk v1.0.2 binary differs from the running binary."
+grep -q '^[[:space:]]*dns-port:' "/proc/$old_pid/net/dev" || die "The router DNS link is missing."
+
+wait_for_unit_removal() {
+    local attempt
+    for ((attempt=0; attempt<100; attempt++)); do
+        if [[ $(systemctl show -p LoadState --value "$service") == not-found ]]; then return 0; fi
+        sleep 0.05
+    done
+    return 1
+}
+
+start_router() {
+    systemd-run --collect --service-type=notify --unit="$service" \
+        -p TimeoutStartSec=10s -p Restart=no \
+        -p "NetworkNamespacePath=$namespace" -p User=alec -p AmbientCapabilities=CAP_NET_RAW \
+        -p CapabilityBoundingSet=CAP_NET_RAW -p NoNewPrivileges=yes -p "WorkingDirectory=$dir" \
+        "$1" "${args[@]}"
+}
+
+lan_mac=$(nsenter --net="$namespace" ./busybox ip link show dev "${ports[0]}" | awk '/link\/ether/ {print $2}')
+stage=$(mktemp -d -- "$dir/.v1.0.3-state.XXXXXXXX")
+gate_active=false
+
+lan_gate() {
+    nsenter --net="$namespace" "$python" ./lan-egress-gate.py "$1" "${ports[0]}"
+}
+
+open_lan() {
+    if "$gate_active"; then
+        lan_gate del || return 1
+        gate_active=false
+    fi
+}
+
+cleanup() {
+    open_lan || echo "Could not remove the temporary LAN egress filter on ${ports[0]}." >&2
+    rm -rf -- "$stage"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+# Prevent an ACK from reaching a client after the final snapshot or during a
+# candidate startup that has to roll back. The incumbent can keep processing.
+lan_gate add
+gate_active=true
+"$python" ./import-v1.0.2-state.py --pid "$old_pid" --lan-mac "$lan_mac" \
+    --output-dir "$stage/seed"
+chown alec -- "$stage/seed/dhcp-leases.v1"
+mv -fT -- "$stage/seed/dhcp-leases.v1" "$dir/dhcp-leases.v1"
+"$python" -c 'import os, sys; fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY); os.fsync(fd); os.close(fd)' "$dir"
+
+[[ $(systemctl show -p MainPID --value "$service") == "$old_pid" ]] ||
+    die "The incumbent changed during the snapshot. Run the switch again."
+systemctl stop "$service" || die "Could not stop v1.0.2."
+
+if [[ -e $log ]]; then
+    if stamp=$(date -u +%Y%m%dT%H%M%S%NZ) &&
+        mv -T -- "$log" "$dir/router-events-v1.0.2-$stamp.log"; then
+        echo "Archived events to $dir/router-events-v1.0.2-$stamp.log"
+    else
+        echo "Could not archive v1.0.2 events. Starting v1.0.3 anyway." >&2
+    fi
+fi
+
+if wait_for_unit_removal && start_router "$new"; then
+    sleep 2
+    if systemctl is-active --quiet "$service"; then
+        open_lan || die "v1.0.3 started but the temporary LAN egress filter could not be removed."
+        echo "v1.0.3 is running. Follow WAN and LAN DHCP and ARP events in $log."
+        exit 0
+    fi
+fi
+
+echo "v1.0.3 failed during startup. Restoring v1.0.2 once." >&2
+if [[ $(systemctl show -p LoadState --value "$service") != not-found ]]; then
+    if ! systemctl stop "$service" && systemctl is-active --quiet "$service"; then
+        die "Could not clear the router service for recovery."
+    fi
+fi
+wait_for_unit_removal || die "Could not clear the router service for recovery."
+start_router "$old" && systemctl is-active --quiet "$service" ||
+    die "v1.0.2 failed to restart. See journalctl -u $service."
+die "v1.0.2 restored. See journalctl -u $service for the failed candidate."

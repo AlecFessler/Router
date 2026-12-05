@@ -438,55 +438,111 @@ pub fn handle(
                 .{ .id = id }
             else
                 .{ .mac = mac };
-            const ciaddr = view.get(.client_ip);
-            const has_ciaddr = !std.meta.eql(ciaddr, ZERO_IP);
+            const request: DhcpTable.LanRequest = .{
+                .xid = xid,
+                .client_ip = view.get(.client_ip),
+                .broadcast_flag = view.get(.broadcast_flag),
+                .vlan_tags = views.getView(.ethernet).get(.vlan_tags),
+            };
+            const has_client_ip = !std.meta.eql(request.client_ip, ZERO_IP);
 
             var assigned_ip: ?IPv4 = null;
             const reply: MessageType = switch (message_type) {
                 .decline => {
-                    const ip = options.requested_ip_address orelse return ignore(buffer, device, iface, xid, "missing_requested_ip");
-                    dhcp_table.decline(client, sender_mac, ip, views.getView(.ethernet).get(.vlan_tags));
+                    const ip = options.requested_ip_address orelse return ignore(
+                        buffer,
+                        device,
+                        iface,
+                        xid,
+                        "missing_requested_ip",
+                    );
+                    dhcp_table.decline(
+                        client,
+                        sender_mac,
+                        ip,
+                        views.getView(.ethernet).get(.vlan_tags),
+                    );
                     if (dhcp_table.lookupByIp(ip) == null)
                         flushForwardingState(ip);
                     return buffer.release(device);
                 },
                 .discover => offer: {
-                    assigned_ip = try dhcp_table.offer(
+                    assigned_ip = switch (try dhcp_table.offer(
                         client,
                         mac,
                         options.requested_ip_address,
                         OFFER_HOLD,
-                    ) orelse return ignore(buffer, device, iface, xid, "pool_exhausted");
+                        request,
+                    )) {
+                        .unavailable => return ignore(buffer, device, iface, xid, "pool_exhausted"),
+                        .probing => return buffer.release(device),
+                        .ready => |ip| ip,
+                    };
                     break :offer .offer;
                 },
-                .inform => if (has_ciaddr) .ack else return ignore(buffer, device, iface, xid, "missing_client_ip"),
+                .inform => if (has_client_ip)
+                    .ack
+                else
+                    return ignore(buffer, device, iface, xid, "missing_client_ip"),
                 .release => {
-                    dhcp_table.release(client, sender_mac, ciaddr);
-                    if (dhcp_table.lookupByIp(ciaddr) == null)
-                        flushForwardingState(ciaddr);
+                    dhcp_table.release(client, sender_mac, request.client_ip);
+                    if (dhcp_table.lookupByIp(request.client_ip) == null)
+                        flushForwardingState(request.client_ip);
                     return buffer.release(device);
                 },
                 .request => request: {
-                    const requested = if (has_ciaddr)
-                        ciaddr
+                    const requested = if (has_client_ip)
+                        request.client_ip
                     else
-                        options.requested_ip_address orelse return ignore(buffer, device, iface, xid, "missing_requested_ip");
+                        options.requested_ip_address orelse return ignore(
+                            buffer,
+                            device,
+                            iface,
+                            xid,
+                            "missing_requested_ip",
+                        );
 
-                    if (!has_ciaddr and options.server_id == null and
+                    if (!has_client_ip and options.server_id == null and
                         classifyDestination(requested) == .lan and
                         dhcp_table.lookupByClient(client) == null)
                         return ignore(buffer, device, iface, xid, "unknown_rebooting_client");
 
-                    dhcp_table.bindOrRenew(client, mac, requested, LAN_LEASE) catch |err| switch (err) {
+                    const bound = dhcp_table.bindLan(
+                        client,
+                        mac,
+                        requested,
+                        LAN_LEASE,
+                        OFFER_HOLD,
+                        request,
+                    ) catch |err| switch (err) {
                         error.InvalidIP, error.InvalidMac => {
-                            ControlLog.event(.dhcp, iface, "request_rejected xid=0x{x:0>8} ip={f} reason={t}", .{ xid, ControlLog.ip(requested), err });
+                            ControlLog.event(
+                                .dhcp,
+                                iface,
+                                "request_rejected xid=0x{x:0>8} ip={f} reason={t}",
+                                .{
+                                    xid,
+                                    ControlLog.ip(requested),
+                                    err,
+                                },
+                            );
                             break :request .nak;
                         },
                         else => {
-                            ControlLog.event(.dhcp, iface, "bind_error xid=0x{x:0>8} ip={f} error={t}", .{ xid, ControlLog.ip(requested), err });
+                            ControlLog.event(
+                                .dhcp,
+                                iface,
+                                "bind_error xid=0x{x:0>8} ip={f} error={t}",
+                                .{
+                                    xid,
+                                    ControlLog.ip(requested),
+                                    err,
+                                },
+                            );
                             return err;
                         },
                     };
+                    if (!bound) return buffer.release(device);
                     assigned_ip = requested;
                     break :request .ack;
                 },
@@ -498,26 +554,7 @@ pub fn handle(
                 },
             };
 
-            const broadcast_flag = view.get(.broadcast_flag);
-            const unicast = reply != .nak and (has_ciaddr or !broadcast_flag);
-            const yiaddr = assigned_ip orelse ZERO_IP;
-            const client_ip = if (has_ciaddr) ciaddr else yiaddr;
-
-            try transmit(device, .lan, .{
-                .kind = reply,
-                .xid = xid,
-                .mac = mac,
-                .client_id = options.client_id,
-                .ciaddr = ciaddr,
-                .yiaddr = yiaddr,
-                .server_id = lan_ip.*,
-                .lease_time = if (assigned_ip != null) LAN_LEASE else null,
-                .src_ip = lan_ip.*,
-                .dst_ip = if (unicast) client_ip else BROADCAST_IP,
-                .dst_mac = if (unicast) mac else BROADCAST_MAC,
-                .broadcast = broadcast_flag,
-                .vlan_tags = views.getView(.ethernet).get(.vlan_tags),
-            });
+            try transmitLanReply(device, request, reply, mac, options.client_id, assigned_ip);
         },
         .wan => {
             const transaction = if (wan_transaction.*) |*pending| pending else return ignore(buffer, device, iface, xid, "no_transaction");
@@ -614,6 +651,62 @@ pub fn declineWan(device: NicApi, tags: []u8) !void {
         .server_id = lease.server_id,
         .broadcast = false,
         .vlan_tags = tags,
+    });
+}
+
+pub fn tickLan(device: NicApi) !void {
+    try dhcp_table.tickReclaim(device);
+    while (try dhcp_table.tickProbe(device, OFFER_HOLD)) |entry| {
+        const probe = entry.probe.?;
+        defer if (probe.kind == .ack) dhcp_table.alloc.free(probe.request.vlan_tags);
+        var owned_client = entry.client;
+        const client_id: ?[]u8 = switch (owned_client) {
+            .mac => null,
+            .id => owned_client.id.bytes[0..owned_client.id.len],
+        };
+
+        const reply: MessageType = switch (probe.kind) {
+            .offer => .offer,
+            .ack => blk: {
+                const client: DhcpTable.Client = if (client_id) |id|
+                    .{ .id = id }
+                else
+                    .{ .mac = entry.mac };
+                try dhcp_table.bindOrRenew(client, entry.mac, entry.ip, LAN_LEASE);
+                break :blk .ack;
+            },
+        };
+        try transmitLanReply(device, probe.request, reply, entry.mac, client_id, entry.ip);
+    }
+}
+
+fn transmitLanReply(
+    device: NicApi,
+    request: DhcpTable.LanRequest,
+    reply: MessageType,
+    mac: Mac,
+    client_id: ?[]u8,
+    assigned_ip: ?IPv4,
+) !void {
+    const has_client_ip = !std.meta.eql(request.client_ip, ZERO_IP);
+    const unicast = reply != .nak and (has_client_ip or !request.broadcast_flag);
+    const your_ip = assigned_ip orelse ZERO_IP;
+    const destination_ip = if (has_client_ip) request.client_ip else your_ip;
+
+    try transmit(device, .lan, .{
+        .kind = reply,
+        .xid = request.xid,
+        .mac = mac,
+        .client_id = client_id,
+        .ciaddr = request.client_ip,
+        .yiaddr = your_ip,
+        .server_id = lan_ip.*,
+        .lease_time = if (assigned_ip != null) LAN_LEASE else null,
+        .src_ip = lan_ip.*,
+        .dst_ip = if (unicast) destination_ip else BROADCAST_IP,
+        .dst_mac = if (unicast) mac else BROADCAST_MAC,
+        .broadcast = request.broadcast_flag,
+        .vlan_tags = request.vlan_tags,
     });
 }
 
