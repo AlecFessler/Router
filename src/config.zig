@@ -7,6 +7,8 @@ const ArpWaitersTable = Router.Tables.ArpWaitersTable.ArpWaitersTable;
 pub const Config = struct {
     lan_rx_buffer_count: usize = 0,
     wan_rx_buffer_count: usize = 0,
+    shared_nic_buffer_count: ?usize = null,
+    tx_queue_capacity: usize = 1024,
 
     fragment_capacity: u32 = 127,
     arp_waiters_capacity: usize = 127,
@@ -34,6 +36,19 @@ pub const Config = struct {
             self.fragment_timeout_seconds == 0)
             return error.InvalidTimeout;
 
+        if (self.shared_nic_buffer_count) |available| {
+            if (self.tx_queue_capacity == 0) return error.InvalidConfig;
+            const per_iface = try std.math.add(usize, try self.fragmentBuffers(), self.tx_queue_capacity);
+            const per_worker = try std.math.add(usize, per_iface, transient_buffers);
+            const needed = try std.math.add(
+                usize,
+                try std.math.mul(usize, 2, per_worker),
+                ArpWaitersTable.buffer_capacity,
+            );
+            if (needed > available) return error.InsufficientSharedNicBuffers;
+            return;
+        }
+
         const needed = try std.math.add(
             usize,
             try std.math.add(usize, try self.fragmentBuffers(), ArpWaitersTable.buffer_capacity),
@@ -45,6 +60,8 @@ pub const Config = struct {
 };
 
 const ConfigFile = struct {
+    shared_nic_buffer_count: ?usize = null,
+    tx_queue_capacity: ?usize = null,
     fragment_capacity: ?u32 = null,
     arp_waiters_capacity: ?usize = null,
     arp_capacity: ?u32 = null,
@@ -72,6 +89,11 @@ pub fn load(
     return .{
         .lan_rx_buffer_count = base.lan_rx_buffer_count,
         .wan_rx_buffer_count = base.wan_rx_buffer_count,
+        .shared_nic_buffer_count = if (base.shared_nic_buffer_count) |count|
+            parsed.value.shared_nic_buffer_count orelse count
+        else
+            null,
+        .tx_queue_capacity = parsed.value.tx_queue_capacity orelse base.tx_queue_capacity,
         .fragment_capacity = parsed.value.fragment_capacity orelse base.fragment_capacity,
         .arp_waiters_capacity = parsed.value.arp_waiters_capacity orelse base.arp_waiters_capacity,
         .arp_capacity = parsed.value.arp_capacity orelse base.arp_capacity,
@@ -116,4 +138,19 @@ test "load reads JSON and keeps defaults for missing fields" {
     try std.testing.expectEqual(@as(u32, 64), cfg.fragment_capacity);
     try std.testing.expectEqual(@as(u32, 60), cfg.arp_ttl_seconds);
     try std.testing.expectEqual(base.arp_waiters_capacity, cfg.arp_waiters_capacity);
+}
+
+test "shared NIC budget charges both TX rings to the same packet pool" {
+    var cfg: Config = .{ .shared_nic_buffer_count = 8164 };
+    try cfg.validate();
+    cfg.shared_nic_buffer_count = 8163;
+    try std.testing.expectError(error.InsufficientSharedNicBuffers, cfg.validate());
+
+    cfg.shared_nic_buffer_count = 8192;
+    cfg.tx_queue_capacity = 2048;
+    try std.testing.expectError(error.InsufficientSharedNicBuffers, cfg.validate());
+    cfg.shared_nic_buffer_count = 10_212;
+    try cfg.validate();
+    cfg.tx_queue_capacity = 0;
+    try std.testing.expectError(error.InvalidConfig, cfg.validate());
 }
