@@ -9,7 +9,7 @@ const ControlLog = Router.Debug.ControlLog;
 const Ethernet = Router.Protocols.Ethernet;
 const IFace = Router.Nic.Api.IFace;
 const PacketNic = Router.Nic.LinuxPacket.Nic;
-const buffers_per_interface = Router.Nic.LinuxPacket.buffers_per_interface;
+const frame_count = Router.Nic.LinuxPacket.frame_count;
 const loadConfig = Router.Config.load;
 const Runtime = Router.Runtime;
 const State = Router.State;
@@ -73,10 +73,18 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const cfg = try loadConfig(init.gpa, init.io, config_path, .{
-        .lan_rx_buffer_count = buffers_per_interface,
-        .wan_rx_buffer_count = buffers_per_interface,
+        .shared_nic_buffer_count = frame_count,
     });
-    var sockets = try PacketNic.init(init.gpa, init.io, lan.?, wan.?);
+    try cfg.validate();
+    var sockets = try PacketNic.init(
+        init.gpa,
+        init.io,
+        lan.?,
+        wan.?,
+        cfg.shared_nic_buffer_count.?,
+        cfg.tx_queue_capacity,
+        &stopping,
+    );
     defer sockets.deinit(init.gpa);
 
     Router.Debug.Cli.enabled = false;
