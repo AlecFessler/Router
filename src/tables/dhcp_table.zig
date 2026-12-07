@@ -529,6 +529,13 @@ pub const DhcpTable = struct {
         return index;
     }
 
+    pub fn matchesOffer(self: *DhcpTable, client: Client, mac: Mac, ip: IPv4, vlan_tags: []const u8) bool {
+        const index = self.matchingLease(client, mac, ip) orelse return false;
+        const entry = self.table.get(index);
+        if (entry.state != .offered) return false;
+        return if (entry.offered_vlan_tags) |tags| sameVlan(tags, vlan_tags) else vlan_tags.len == 0;
+    }
+
     pub fn release(self: *DhcpTable, client: Client, mac: Mac, ip: IPv4) void {
         const index = self.matchingLease(client, mac, ip) orelse
             return ControlLog.event(.dhcp, .lan, "release_ignored ip={f} mac={x}", .{ ControlLog.ip(ip), &mac });

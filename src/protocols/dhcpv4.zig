@@ -438,7 +438,7 @@ pub fn handle(
                 .{ .id = id }
             else
                 .{ .mac = mac };
-            const request: DhcpTable.LanRequest = .{
+            var request: DhcpTable.LanRequest = .{
                 .xid = xid,
                 .client_ip = view.get(.client_ip),
                 .broadcast_flag = view.get(.broadcast_flag),
@@ -491,7 +491,19 @@ pub fn handle(
                     return buffer.release(device);
                 },
                 .request => request: {
-                    const requested = if (has_client_ip)
+                    const requested = if (has_client_ip and options.server_id != null) selecting: {
+                        const offered = options.requested_ip_address orelse break :request .nak;
+                        if (!std.meta.eql(sender_mac, mac) or !dhcp_table.matchesOffer(
+                            client,
+                            mac,
+                            offered,
+                            request.vlan_tags,
+                        )) break :request .nak;
+
+                        // A SELECTING client may leave its old address in ciaddr.
+                        request.client_ip = ZERO_IP;
+                        break :selecting offered;
+                    } else if (has_client_ip)
                         request.client_ip
                     else
                         options.requested_ip_address orelse return ignore(

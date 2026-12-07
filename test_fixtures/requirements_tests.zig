@@ -172,6 +172,78 @@ test "LAN DHCP probes before offering and syncs before acknowledging a lease" {
     try expect(saved.deadline_ms > std.Io.Timestamp.now(io, .real).toMilliseconds());
 }
 
+test "LAN DHCP ignores stale client IP only for the client's matching offer" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    defer State.closePersistent();
+    var vtable = io.vtable.*;
+    vtable.now = probeClock;
+    const probe_io: std.Io = .{ .vtable = &vtable, .userdata = io.userdata };
+    probe_ms = 0;
+
+    const offered: [4]u8 = .{ 192, 168, 86, 3 };
+    var h = try f.H.init(alloc, probe_io, .{ .dhcp_pool = &.{ f.client, offered } });
+    defer h.deinit();
+    const nic = h.nic.api();
+    try State.loadPersistent(tmp.dir, nic.macAddress(.lan));
+    const table = &State.dhcp_table;
+    try table.bindOrRenew(.{ .mac = f.gm }, f.gm, f.client, .fromSeconds(600));
+
+    const mac = f.cm;
+    const xid = 52;
+    const discover = try f.fixtures.DhcpClient.frame(alloc, mac, .{
+        .message_type = 1,
+        .xid = xid,
+        .ciaddr = f.client,
+        .client_id = "selecting client",
+    });
+    defer alloc.free(discover);
+    try f.inject(&h, .lan, discover);
+    try f.D.tickLan(nic);
+    probe_ms = 1000;
+    try f.D.tickLan(nic);
+    try eq(offered, (try f.message(&h, .lan, .offer)).get(.your_ip));
+
+    for ([_]f.fixtures.DhcpClient.Opts{
+        .{ .message_type = 3, .requested_ip = f.client },
+        .{ .message_type = 3, .requested_ip = offered, .client_id = "another client" },
+        .{ .message_type = 3, .requested_ip = offered, .chaddr = f.gm },
+        .{ .message_type = 3, .requested_ip = offered, .vlan_tags = &.{.{ .vid = 37 }} },
+        .{ .message_type = 3 },
+    }) |invalid| {
+        var opts = invalid;
+        opts.xid = xid;
+        opts.ciaddr = f.client;
+        opts.server_id = State.lan_ip;
+        opts.client_id = opts.client_id orelse "selecting client";
+
+        h.nic.resetLogs();
+        const frame = try f.fixtures.DhcpClient.frame(alloc, mac, opts);
+        defer alloc.free(frame);
+        try f.inject(&h, .lan, frame);
+        _ = try f.message(&h, .lan, .nak);
+        try eq(null, try table.lease_store.?.read(offered));
+    }
+
+    h.nic.resetLogs();
+    const request = try f.fixtures.DhcpClient.frame(alloc, mac, .{
+        .message_type = 3,
+        .xid = xid,
+        .client_id = "selecting client",
+        .ciaddr = f.client,
+        .requested_ip = offered,
+        .server_id = State.lan_ip,
+    });
+    defer alloc.free(request);
+    try f.inject(&h, .lan, request);
+    const ack = try f.message(&h, .lan, .ack);
+    try eq(offered, ack.get(.your_ip));
+    try eq([_]u8{0} ** 4, ack.get(.client_ip));
+    try eq(offered, (try f.emitted(&h, 0, .lan)).get(.dst));
+    try eq(mac, (try table.lease_store.?.read(offered)).?.last_owner);
+    try eq(f.gm, (try table.lease_store.?.read(f.client)).?.last_owner);
+}
+
 test "a LAN probe conflict quarantines its slot and a fresh REQUEST cannot skip probing" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

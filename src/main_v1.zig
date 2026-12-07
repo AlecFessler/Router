@@ -28,10 +28,16 @@ fn run(io: std.Io, sockets: *PacketNic, iface: IFace) void {
     const nic = sockets.api();
     const tick_ms = 50;
     var next_tick: i64 = 0;
+    var next_rx_sample: i64 = 0;
     var errors: usize = 0;
 
     while (!stopping.load(.acquire) and !sockets.failed.load(.acquire)) {
         const now = std.Io.Timestamp.now(io, .boot).toMilliseconds();
+        if (now >= next_rx_sample) {
+            next_rx_sample = now + 1000;
+            sockets.reportRxDrops(iface);
+        }
+
         if (now >= next_tick) {
             next_tick = now + tick_ms;
             switch (iface) {

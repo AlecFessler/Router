@@ -26,6 +26,8 @@ const Port = struct {
     index: i32,
     mac: Mac,
     drops: std.atomic.Value(u64) = .init(0),
+    rx_socket_drops: u64 = 0,
+    rx_stats_failed: bool = false,
     tx: [][]u8 = &.{},
     tx_head: usize = 0,
     tx_len: usize = 0,
@@ -84,6 +86,24 @@ const Port = struct {
         const count = self.drops.fetchAdd(1, .monotonic) + 1;
         if (std.math.isPowerOfTwo(count))
             log.warn("{t} dropped {d} frames, latest reason {s}", .{ iface, count, reason });
+    }
+    fn reportRxDrops(self: *Port, name: []const u8) void {
+        // PACKET_STATISTICS returns counters since the previous read and resets them.
+        var stats: extern struct { packets: u32, drops: u32 } = undefined;
+        var len: linux.socklen_t = @sizeOf(@TypeOf(stats));
+        const rc = linux.getsockopt(self.fd, linux.SOL.PACKET, linux.PACKET.STATISTICS, std.mem.asBytes(&stats), &len);
+        const err = linux.errno(rc);
+        if (err != .SUCCESS or len != @sizeOf(@TypeOf(stats))) {
+            if (!self.rx_stats_failed)
+                log.warn("{s} RX socket statistics unavailable, errno={t} len={d}", .{ name, err, len });
+            self.rx_stats_failed = true;
+            return;
+        }
+        self.rx_stats_failed = false;
+        if (stats.drops == 0) return;
+
+        self.rx_socket_drops += stats.drops;
+        log.warn("{s} RX socket drops +{d}, total {d}", .{ name, stats.drops, self.rx_socket_drops });
     }
 };
 
@@ -163,6 +183,10 @@ pub const Nic = struct {
                 .transmit = transmit,
             },
         };
+    }
+
+    pub fn reportRxDrops(self: *Nic, iface: IFace) void {
+        self.ports[@intFromEnum(iface)].reportRxDrops(@tagName(iface));
     }
 
     pub fn wait(self: *Nic, iface: IFace, timeout_ms: i32) void {
