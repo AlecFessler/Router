@@ -14,6 +14,7 @@ const loadConfig = Router.Config.load;
 const Runtime = Router.Runtime;
 const State = Router.State;
 const ViewStack = Router.Protocols.ViewStack;
+const WanIngress = Router.Debug.WanIngress;
 const tickLan = Router.Protocols.DHCPv4.tickLan;
 const tickWan = Router.Protocols.DHCPv4.tickWan;
 
@@ -26,6 +27,9 @@ fn stop(_: std.posix.SIG) callconv(.c) void {
 
 fn run(io: std.Io, sockets: *PacketNic, iface: IFace) void {
     const nic = sockets.api();
+    WanIngress.enabled = iface == .wan;
+    defer if (iface == .wan) WanIngress.flush();
+
     const tick_ms = 50;
     var next_tick: i64 = 0;
     var next_rx_sample: i64 = 0;
@@ -36,6 +40,7 @@ fn run(io: std.Io, sockets: *PacketNic, iface: IFace) void {
         if (now >= next_rx_sample) {
             next_rx_sample = now + 1000;
             sockets.reportRxDrops(iface);
+            if (iface == .wan) WanIngress.flush();
         }
 
         if (now >= next_tick) {

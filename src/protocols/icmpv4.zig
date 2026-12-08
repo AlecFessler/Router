@@ -20,6 +20,7 @@ const PcapParser = Router.TestFixtures.PcapParser;
 const TimeExceeded = Router.Protocols.ICMPv4Messages.TimeExceeded;
 const View = Router.Meta.View.View;
 const ViewStack = Router.Protocols.ViewStack;
+const WanIngress = Router.Debug.WanIngress;
 
 const checksumContribution = Router.Meta.Checksum.checksumContribution;
 const classifyDestination = Router.Protocols.IPv4.classifyDestination;
@@ -89,6 +90,7 @@ pub fn handle(
             try TimeExceeded.handle(buffer, device, iface, views);
         },
         else => {
+            if (iface == .wan) WanIngress.record(.unsupported_icmp, views.getView(.ipv4).*);
             Router.Debug.Unhandled.report(
                 iface,
                 "ICMPv4: packet with type: {f} unhandled",
@@ -150,22 +152,32 @@ pub fn forwardQuotedError(
 
     const egress, const next_hop = switch (iface) {
         .wan => wan: {
-            if (!outer.fieldCmp(.dst, .{ .eq = lease.ip }) or
-                !quote.fieldCmp(.src, .{ .eq = lease.ip }))
+            if (!outer.fieldCmp(.dst, .{ .eq = lease.ip })) {
+                WanIngress.record(.foreign_destination, outer.*);
                 return buffer.release(device);
+            }
+            if (!quote.fieldCmp(.src, .{ .eq = lease.ip })) {
+                WanIngress.record(.no_mapping, outer.*);
+                return buffer.release(device);
+            }
 
             const inside, const mapping = nat_table.inboundEntry(.{
                 .protocol = protocol,
                 .ip = quote.get(.src),
                 .port = transport.get(.src_port),
-            }) orelse return buffer.release(device);
+            }) orelse {
+                WanIngress.record(.no_mapping, outer.*);
+                return buffer.release(device);
+            };
 
             const quoted_peer: NatTable.Peer = .{
                 .ip = quote.get(.dst),
                 .port = if (protocol == .icmp) inside.port else transport.get(.dst_port),
             };
-            if (!inside.permitsReply(mapping, quoted_peer))
+            if (!inside.permitsReply(mapping, quoted_peer)) {
+                WanIngress.record(.peer_filtered, outer.*);
                 return buffer.release(device);
+            }
 
             rewriteQuotedEndpoint(&quote, &transport, .src, inside.ip, inside.port);
             if (inside.service_peer) |peer| {

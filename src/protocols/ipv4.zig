@@ -18,6 +18,7 @@ const Tcp = Router.Protocols.Tcp;
 const Udp = Router.Protocols.Udp;
 const View = Router.Meta.View.View;
 const ViewStack = Router.Protocols.ViewStack;
+const WanIngress = Router.Debug.WanIngress;
 
 const queueForArpResolution = Router.Protocols.Arp.queueForArpResolution;
 const sendTtlExceeded = Router.Protocols.ICMPv4Messages.TimeExceeded.sendTtlExceeded;
@@ -181,7 +182,13 @@ pub fn handle(
             .wan => view.fieldCmp(.dst, .{ .eq = lease.ip }) and
                 classifyDestination(view.get(.src)) == .wan,
         };
-        if (!should_forward) return buffer.release(device);
+        if (!should_forward) {
+            if (iface == .wan) WanIngress.record(
+                if (!view.fieldCmp(.dst, .{ .eq = lease.ip })) .foreign_destination else .invalid_source,
+                view,
+            );
+            return buffer.release(device);
+        }
 
         // The pending-fragment queue owns each NIC buffer until the head arrives.
         if (buffer != .nic) return error.InvalidField;
@@ -206,6 +213,7 @@ pub fn handle(
         .tcp => try Tcp.handle(buffer, device, iface, views),
         .udp => try Udp.handle(buffer, device, iface, views),
         else => {
+            if (iface == .wan) WanIngress.record(.unsupported_protocol, view);
             Router.Debug.Unhandled.report(
                 iface,
                 "IPv4: packet with protocol: {f} unhandled",
@@ -288,13 +296,17 @@ pub fn forwardNat(
             return forward(buffer, device, .wan, lease.router, views);
         },
         .wan => {
-            if (!ip_view.fieldCmp(.dst, .{ .eq = lease.ip }))
+            if (!ip_view.fieldCmp(.dst, .{ .eq = lease.ip })) {
+                WanIngress.record(.foreign_destination, ip_view.*);
                 return buffer.release(device);
+            }
 
             // A source on the LAN, on the router itself, or in non-routable
             // space cannot legitimately arrive from the WAN (RFC 2827/BCP 38).
-            if (classifyDestination(ip_view.get(.src)) != .wan)
+            if (classifyDestination(ip_view.get(.src)) != .wan) {
+                WanIngress.record(.invalid_source, ip_view.*);
                 return buffer.release(device);
+            }
 
             const key: NatTable.Key = .{
                 .protocol = ip_view.get(.protocol),
@@ -302,15 +314,19 @@ pub fn forwardNat(
                 .port = transport_view.get(fields.wan),
             };
 
-            const inside, const mapping = nat_table.inboundEntry(key) orelse
+            const inside, const mapping = nat_table.inboundEntry(key) orelse {
+                WanIngress.record(.no_mapping, ip_view.*);
                 return buffer.release(device);
+            };
 
             const source_peer: NatTable.Peer = .{
                 .ip = ip_view.get(.src),
                 .port = if (inside.protocol == .icmp) inside.port else transport_view.get(fields.lan),
             };
-            if (!inside.permitsReply(mapping, source_peer))
+            if (!inside.permitsReply(mapping, source_peer)) {
+                WanIngress.record(.peer_filtered, ip_view.*);
                 return buffer.release(device);
+            }
 
             if (ip_view.get(.ttl) <= 1) {
                 return sendTtlExceeded(buffer, device, iface, views);

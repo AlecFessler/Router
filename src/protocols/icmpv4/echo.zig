@@ -15,6 +15,7 @@ const PcapParser = Router.TestFixtures.PcapParser;
 const TestUtils = Router.TestFixtures.Utils;
 const View = Router.Meta.View.View;
 const ViewStack = Router.Protocols.ViewStack;
+const WanIngress = Router.Debug.WanIngress;
 
 const classifyDestination = Router.Protocols.IPv4.classifyDestination;
 const forwardNat = Router.Protocols.IPv4.forwardNat;
@@ -84,7 +85,10 @@ pub fn handle(
             NAT_TIMEOUT,
         );
     }
-    if (message_type != .echo_request or !addressed_to_me) return buffer.release(device);
+    if (message_type != .echo_request or !addressed_to_me) {
+        if (iface == .wan) WanIngress.record(.foreign_destination, ip_view.*);
+        return buffer.release(device);
+    }
 
     const ethernet_view = views.getView(.ethernet);
     const sender_ip = ip_view.get(.src);
@@ -92,7 +96,13 @@ pub fn handle(
     if (ethernet_view.get(.src_mac)[0] & 1 != 0 or
         sender_class == .broadcast or
         sender_class == .multicast or
-        sender_class == .drop) return buffer.release(device);
+        sender_class == .drop)
+    {
+        if (iface == .wan) WanIngress.record(.invalid_source, ip_view.*);
+        return buffer.release(device);
+    }
+
+    if (iface == .wan) WanIngress.record(.local_echo, ip_view.*);
 
     const bytes = buffer.bytes();
     const frame_len = bytes.len - ethernet_view.get(.payload).len + ip_view.get(.total_length);
