@@ -44,6 +44,21 @@ pub fn build(b: *std.Build) void {
         b.step("test-v1", "Exercise the router over isolated Linux Ethernet links").dependOn(&smoke.step);
     }
 
+    if (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64) {
+        const x550 = b.addExecutable(.{
+            .name = "router-x550",
+            .version = version,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/main_x550.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        x550.root_module.addImport("router", router);
+        const install_x550 = b.addInstallArtifact(x550, .{});
+        b.step("x550", "Build the Intel X550 VFIO polling router").dependOn(&install_x550.step);
+    }
+
     const shadow = b.addExecutable(.{
         .name = "router-shadow",
         .root_module = b.createModule(.{

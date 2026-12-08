@@ -1,0 +1,186 @@
+//! Bind two X550-T2 functions to vfio-pci before starting this polling router.
+//! The two CPU arguments identify separate physical cores for LAN and WAN.
+const std = @import("std");
+const Router = @import("router");
+const ControlLog = Router.Debug.ControlLog;
+const Ethernet = Router.Protocols.Ethernet;
+const IFace = Router.Nic.Api.IFace;
+const Runtime = Router.Runtime;
+const State = Router.State;
+const ViewStack = Router.Protocols.ViewStack;
+const WanIngress = Router.Debug.WanIngress;
+const X550 = Router.Nic.X550;
+
+const loadConfig = Router.Config.load;
+const tickLan = Router.Protocols.DHCPv4.tickLan;
+const tickWan = Router.Protocols.DHCPv4.tickWan;
+
+const linux = std.os.linux;
+
+var worker_failed = std.atomic.Value(bool).init(false);
+var affinity_failed = std.atomic.Value(bool).init(false);
+var stopping = std.atomic.Value(bool).init(false);
+pub const std_options: std.Options = .{ .logFn = ControlLog.logFn };
+
+fn stop(_: std.posix.SIG) callconv(.c) void {
+    stopping.store(true, .release);
+}
+
+fn run(io: std.Io, driver: *X550.Nic, iface: IFace) void {
+    const nic = driver.api();
+    WanIngress.enabled = iface == .wan;
+    defer if (iface == .wan) WanIngress.flush();
+
+    const tick_ms = 50;
+    var next_tick: i64 = 0;
+    var next_rx_sample: i64 = 0;
+    var errors: usize = 0;
+    var last_activity_us: i64 = 0;
+
+    while (!stopping.load(.acquire)) {
+        const now_us = std.Io.Timestamp.now(io, .boot).toMicroseconds();
+        const now = @divTrunc(now_us, std.time.us_per_ms);
+        if (now >= next_rx_sample) {
+            next_rx_sample = now + 1000;
+            driver.reportRxDrops(iface);
+            if (iface == .wan) WanIngress.flush();
+        }
+
+        if (now >= next_tick) {
+            next_tick = now + tick_ms;
+            switch (iface) {
+                .wan => {
+                    State.arp_waiters_table.expire(nic);
+                    tickWan(io, nic) catch |err| std.log.scoped(.dhcp).warn("iface=wan tick_error={t}", .{err});
+                },
+                .lan => tickLan(nic) catch |err| {
+                    std.log.scoped(.dhcp).warn("iface=lan tick_error={t}", .{err});
+                },
+            }
+        }
+
+        if (nic.receive(iface)) |packet| {
+            last_activity_us = now_us;
+            ControlLog.frame(iface, .rx, packet, "received");
+            var views: ViewStack = .{};
+            Ethernet.handle(.{ .nic = packet }, nic, iface, &views) catch |err| {
+                nic.release(packet);
+                errors += 1;
+                if (std.math.isPowerOfTwo(errors))
+                    std.log.warn("{t} handler errors {d}, latest {t}", .{ iface, errors, err });
+            };
+        } else if (now_us - last_activity_us < X550.idle_spin_us) {
+            std.atomic.spinLoopHint();
+        } else {
+            const timeout: i32 = @intCast(@min(next_tick, next_rx_sample) - now);
+            _ = driver.wait(iface, timeout, -1) catch |err| {
+                std.log.err("{t} interrupt wait: {t}", .{ iface, err });
+                worker_failed.store(true, .release);
+                stopping.store(true, .release);
+                return;
+            };
+        }
+    }
+}
+
+fn cpuMask(cpu: usize) !linux.cpu_set_t {
+    var mask: linux.cpu_set_t = @splat(0);
+    const word_bits = @bitSizeOf(usize);
+    if (cpu / word_bits >= mask.len) return error.InvalidCpu;
+    mask[cpu / word_bits] = @as(usize, 1) << @intCast(cpu % word_bits);
+    return mask;
+}
+
+fn runWan(io: std.Io, driver: *X550.Nic, mask: linux.cpu_set_t, ready: *std.Io.Event) void {
+    linux.sched_setaffinity(0, &mask) catch {
+        affinity_failed.store(true, .release);
+        stopping.store(true, .release);
+        ready.set(io);
+        return;
+    };
+    ready.set(io);
+    run(io, driver, .wan);
+}
+
+pub fn main(init: std.process.Init) !void {
+    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
+    defer args.deinit();
+    _ = args.skip();
+
+    const lan = args.next();
+    const wan = args.next();
+    const lan_cpu_arg = args.next();
+    const wan_cpu_arg = args.next();
+    const config_path = args.next();
+    if (lan == null or wan == null or lan_cpu_arg == null or wan_cpu_arg == null or args.next() != null) {
+        std.debug.print("Usage: router-x550 <lan-pci-bdf> <wan-pci-bdf> <lan-cpu> <wan-cpu> [config.json]\n", .{});
+        return error.InvalidArguments;
+    }
+
+    const lan_cpu = try std.fmt.parseInt(usize, lan_cpu_arg.?, 10);
+    const wan_cpu = try std.fmt.parseInt(usize, wan_cpu_arg.?, 10);
+    if (lan_cpu == wan_cpu) return error.ExpectedDistinctCpus;
+    const lan_mask = try cpuMask(lan_cpu);
+    const wan_mask = try cpuMask(wan_cpu);
+    var allowed: linux.cpu_set_t = undefined;
+    const affinity_rc = linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &allowed);
+    if (linux.errno(affinity_rc) != .SUCCESS) return error.CannotReadCpuAffinity;
+    for (allowed, lan_mask, wan_mask) |available, lan_bits, wan_bits| {
+        if ((lan_bits | wan_bits) & ~available != 0) return error.CpuNotAvailable;
+    }
+
+    var siblings: [2][]u8 = undefined;
+    var siblings_read: usize = 0;
+    defer for (siblings[0..siblings_read]) |list| init.gpa.free(list);
+    for ([_]usize{ lan_cpu, wan_cpu }, &siblings) |cpu, *list| {
+        var path: [100]u8 = undefined;
+        const file = try std.fmt.bufPrint(
+            &path,
+            "/sys/devices/system/cpu/cpu{d}/topology/thread_siblings_list",
+            .{cpu},
+        );
+        list.* = try std.Io.Dir.cwd().readFileAlloc(init.io, file, init.gpa, .limited(4096));
+        siblings_read += 1;
+    }
+    if (std.mem.eql(u8, siblings[0], siblings[1])) return error.ExpectedDistinctPhysicalCores;
+
+    var cfg = try loadConfig(init.gpa, init.io, config_path, .{
+        .shared_nic_buffer_count = X550.usable_frames,
+    });
+    if (cfg.shared_nic_buffer_count == null or cfg.shared_nic_buffer_count.? > X550.usable_frames)
+        return error.InvalidX550BufferBudget;
+    // Both software-pending and hardware-owned TX frames count toward the pool.
+    cfg.tx_queue_capacity = X550.tx_capacity;
+    try cfg.validate();
+
+    const signal: std.posix.Sigaction = .{ .handler = .{ .handler = stop }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(.INT, &signal, null);
+    std.posix.sigaction(.TERM, &signal, null);
+    try linux.sched_setaffinity(0, &lan_mask);
+    defer linux.sched_setaffinity(0, &allowed) catch {};
+
+    const driver = try X550.Nic.init(init.gpa, init.io, .{ lan.?, wan.? }, &stopping);
+    defer driver.deinit();
+
+    Router.Debug.Cli.enabled = false;
+    const nic = driver.api();
+    defer State.closePersistent();
+    try Runtime.setup(cfg, init.gpa, init.io, nic, .{ 192, 168, 86, 1 }, .{ 255, 255, 255, 0 });
+    defer Runtime.teardown(init.gpa, nic);
+    try State.loadPersistent(.cwd(), nic.macAddress(.lan));
+
+    try ControlLog.open();
+    defer ControlLog.close(init.io);
+    std.log.scoped(.cutover).info("start lan={s} cpu={d} wan={s} cpu={d}", .{
+        lan.?, lan_cpu, wan.?, wan_cpu,
+    });
+    defer std.log.scoped(.cutover).info("stop", .{});
+
+    var ready: std.Io.Event = .unset;
+    const worker = try std.Thread.spawn(.{}, runWan, .{ init.io, driver, wan_mask, &ready });
+    defer worker.join();
+    ready.waitUncancelable(init.io);
+    run(init.io, driver, .lan);
+    if (worker_failed.load(.acquire)) return error.X550WorkerFailed;
+    if (affinity_failed.load(.acquire)) return error.CannotPinWanWorker;
+}

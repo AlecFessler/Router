@@ -3,3 +3,7 @@ pub const LinuxPacket = @import("linux_packet.zig");
 pub const Shadow = @import("shadow.zig");
 pub const Simulation = @import("simulation.zig");
 pub const Testing = @import("testing.zig");
+pub const Vfio = @import("vfio.zig");
+pub const X550 = @import("x550-t2.zig");
+pub const X550Phy = @import("x550-phy.zig");
+pub const X550Registers = @import("x550-registers.zig");

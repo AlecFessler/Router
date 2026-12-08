@@ -1,0 +1,659 @@
+//! Zero-copy polling backend for the Intel X550-T2 copper physical functions.
+const std = @import("std");
+const Router = @import("router");
+
+const Api = Router.Nic.Api.Api;
+const Bar = Router.Nic.X550Registers.Bar;
+const ControlLog = Router.Debug.ControlLog;
+const IFace = Router.Nic.Api.IFace;
+const Mac = Router.Protocols.Ethernet.Mac;
+const Vfio = Router.Nic.Vfio.Vfio;
+const X550Phy = Router.Nic.X550Phy;
+
+const dma_base = Router.Nic.Vfio.dma_base;
+
+const linux = std.os.linux;
+
+const log = std.log.scoped(.x550);
+const ring_size = 512;
+const frame_bytes = 2048;
+const rx_packet_buffer_kib = 384;
+const tx_packet_buffer_kib = 160;
+const maximum_wire_bytes = 1526; // MTU 1500, Ethernet header, two VLAN tags, FCS.
+const max_frame_bytes = maximum_wire_bytes - 4; // hardware supplies FCS
+const pending_capacity = 256;
+pub const tx_capacity = ring_size - 1 + pending_capacity;
+pub const usable_frames = 8192;
+const frame_count = usable_frames + 2 * ring_size;
+
+const link_up = 1 << 30;
+const queue_enable = 1 << 25;
+const queue_vector_bit = 1;
+pub const idle_spin_us = 25;
+const descriptor_done = 1;
+const end_of_packet = 1 << 1;
+const bad_rx_frame = 0x3b000000;
+const tx_data_descriptor = 0x00300000;
+const tx_report_status = 1 << 27;
+const tx_end_packet = 1 << 24;
+const tx_insert_crc = 1 << 25;
+const tx_advanced = 1 << 29;
+
+const RxDescriptor = extern struct {
+    address_or_info: u64,
+    status: u32,
+    length: u16,
+    vlan: u16,
+
+    fn post(self: *volatile RxDescriptor, address: u64) void {
+        self.address_or_info = address;
+        self.status = 0;
+        self.length = 0;
+        self.vlan = 0;
+    }
+};
+
+const TxDescriptor = extern struct {
+    address: u64,
+    command_and_length: u32,
+    status_and_payload_length: u32,
+
+    fn submit(self: *volatile TxDescriptor, address: u64, len: u32) void {
+        self.address = address;
+        self.command_and_length = tx_advanced | tx_data_descriptor | tx_report_status |
+            tx_end_packet | tx_insert_crc | len;
+        self.status_and_payload_length = len << 14;
+    }
+};
+
+const Dma = extern struct {
+    rx: [2][ring_size]RxDescriptor align(128),
+    tx: [2][ring_size]TxDescriptor align(128),
+    frames: [frame_count][frame_bytes]u8 align(frame_bytes),
+};
+
+comptime {
+    std.debug.assert(@sizeOf(RxDescriptor) == 16 and @offsetOf(RxDescriptor, "status") == 8);
+    std.debug.assert(@sizeOf(TxDescriptor) == 16 and @offsetOf(TxDescriptor, "status_and_payload_length") == 12);
+    std.debug.assert(@sizeOf(Dma) % 4096 == 0);
+}
+
+const FrameId = u16;
+const RingIndex = u9;
+
+const Owner = enum {
+    free,
+    rx,
+    router,
+    pending,
+    tx,
+};
+
+const Frame = struct {
+    previous: ?FrameId = null,
+    egress: IFace = .lan,
+    owner: Owner = .free,
+};
+
+const Pool = struct {
+    frames: [frame_count]Frame = @splat(.{}),
+    free: ?FrameId = null,
+    mutex: std.Io.Mutex = .init,
+
+    fn push(self: *Pool, io: std.Io, id: FrameId, owner: Owner) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        const frame = &self.frames[id];
+        std.debug.assert(frame.owner == owner);
+        frame.owner = .free;
+        frame.previous = self.free;
+        self.free = id;
+    }
+
+    fn pop(self: *Pool, io: std.Io, owner: Owner, egress: IFace) ?FrameId {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        const id = self.free orelse return null;
+        const frame = &self.frames[id];
+        std.debug.assert(frame.owner == .free);
+        self.free = frame.previous;
+        frame.* = .{ .owner = owner, .egress = egress };
+        return id;
+    }
+};
+
+const PendingFrame = struct {
+    id: FrameId,
+    length: u16,
+};
+
+const Port = struct {
+    bar: Bar,
+    irq_event: i32 = -1,
+    mac: Mac = @splat(0),
+    rx_buffers: [ring_size]FrameId = undefined,
+    tx_buffers: [ring_size]FrameId = undefined,
+    rx_next: RingIndex = 0,
+    tx_head: RingIndex = 0,
+    tx_tail: RingIndex = 0,
+    discard_chain: bool = false,
+    tx_mutex: std.Io.Mutex = .init,
+    pending: [pending_capacity]PendingFrame = undefined,
+    pending_head: u8 = 0,
+    pending_count: usize = 0,
+    rx_errors: u64 = 0,
+    rx_missed: u64 = 0,
+    rx_queue_drops: u64 = 0,
+    tx_pending_drops: u64 = 0,
+
+    fn configure(self: *Port, io: std.Io, rx_dma: u64, tx_dma: u64) !void {
+        const bar = self.bar;
+        bar.write(.interrupt_mask_clear, std.math.maxInt(u32));
+        bar.write(.extended_mask_clear0, std.math.maxInt(u32));
+        bar.write(.extended_mask_clear1, std.math.maxInt(u32));
+        // Queue zero RX and TX both use MSI-X vector zero. The vector stays
+        // masked while the worker polls and auto-masks on interrupt delivery.
+        bar.write(.interrupt_vector0, 0x8080);
+        bar.write(.interrupt_throttle0, 0);
+        bar.write(.interrupt_auto_clear, queue_vector_bit);
+        bar.write(.extended_auto_mask0, queue_vector_bit);
+        bar.write(.interrupt_control, (1 << 31) | (1 << 30) | (1 << 5) | (1 << 4));
+
+        // VFIO reset both PCI functions before enabling bus mastering.
+        try bar.wait(io, .nvm_control, 1 << 9, 1 << 9, 1000); // NVM auto-read done
+        try bar.wait(io, .rx_dma_control, 1 << 3, 1 << 3, 100); // DMA initialization done
+        try X550Phy.start(bar, io);
+
+        const low = bar.read(.station_low);
+        const high = bar.read(.station_high);
+        var address: [8]u8 = undefined;
+        std.mem.writeInt(u32, address[0..4], low, .little);
+        std.mem.writeInt(u32, address[4..8], high, .little);
+        self.mac = address[0..6].*;
+        if (self.mac[0] & 1 != 0 or std.mem.allEqual(u8, &self.mac, 0))
+            return error.InvalidX550StationAddress;
+        bar.write(.station_high, (high & 0xffff) | (1 << 31));
+
+        // One traffic class and queue zero. Leave VLAN tags in the Ethernet frame.
+        bar.write(.rx_control, 0);
+        bar.write(.rx_queue_selection, 0);
+        bar.write(.receive_filter, 1 << 10); // accept broadcast and station unicast
+        bar.modify(.rx_filter_control, 0, 0b111 << 5); // disable receive coalescing and NFS inspection
+        bar.write(.rx_coalescing, 0);
+        bar.modify(.mac_control, 0, (1 << 10) | 0b111); // TX pad, long frames, RX strip FCS, TX insert FCS
+        bar.modify(.max_frame, 0xffff0000, maximum_wire_bytes << 16);
+        bar.write(.rx_packet_buffer, rx_packet_buffer_kib << 10);
+        bar.write(.tx_packet_buffer, tx_packet_buffer_kib << 10);
+        bar.write(.tx_packet_threshold, tx_packet_buffer_kib - 10);
+
+        bar.write(.tx_flow_control, 0);
+        bar.write(.rx_flow_control, 0);
+        bar.write(.flow_control_pause_time, 0);
+        bar.write(.flow_control_refresh, 0);
+        bar.write(.flow_control_low_water, 0);
+        // The threshold must be programmed even when pause frames are disabled.
+        bar.write(.flow_control_high_water, (rx_packet_buffer_kib - 24) << 10);
+
+        bar.modify(.tx_arbiter, 0, 1 << 6);
+        bar.write(.tx_queue_selection, 0);
+        bar.modify(.tx_arbiter, 1 << 6, 0);
+
+        bar.write(.tx_queue_control, 0);
+        bar.write(.tx_base_low, @truncate(tx_dma));
+        bar.write(.tx_base_high, @truncate(tx_dma >> 32));
+        bar.write(.tx_ring_bytes, ring_size * @sizeOf(TxDescriptor));
+        bar.write(.tx_head, 0);
+        bar.write(.tx_tail, 0);
+        bar.modify(.tx_dma_control, 0, 1);
+        // Per-descriptor RS requires WTHRESH (bits 22:16) to be zero.
+        bar.write(.tx_queue_control, queue_enable | (1 << 8) | 32);
+        try bar.wait(io, .tx_queue_control, queue_enable, queue_enable, 100);
+
+        bar.write(.rx_queue_control, 0);
+        bar.write(.rx_base_low, @truncate(rx_dma));
+        bar.write(.rx_base_high, @truncate(rx_dma >> 32));
+        bar.write(.rx_ring_bytes, ring_size * @sizeOf(RxDescriptor));
+        bar.flush();
+        bar.write(.rx_head, 0);
+        bar.write(.rx_tail, 0);
+        // Advanced one-buffer descriptors, 2 KiB buffers, drop when the ring is full.
+        bar.write(.rx_buffer_control, (1 << 28) | (1 << 25) | (frame_bytes / 1024));
+        bar.modify(.rx_dma_control, 0x003e0000, 0x06000002);
+        bar.write(.rx_queue_control, queue_enable);
+        try bar.wait(io, .rx_queue_control, queue_enable, queue_enable, 100);
+        _ = bar.read(.missed_packets);
+        _ = bar.read(.rx_queue_drops);
+        bar.write(.rx_tail, ring_size - 1);
+        bar.write(.rx_control, 1);
+        bar.modify(.control_extended, 0, 1 << 28); // driver loaded
+        bar.flush();
+    }
+
+    fn stop(self: *Port, io: std.Io) void {
+        const bar = self.bar;
+        bar.write(.extended_mask_clear0, queue_vector_bit);
+        bar.modify(.control_extended, 1 << 28, 0);
+        bar.modify(.rx_queue_control, queue_enable, 0);
+        bar.wait(io, .rx_queue_control, queue_enable, 0, 100) catch |err|
+            log.warn("disabling RX queue: {t}", .{err});
+        std.Io.sleep(io, .fromMicroseconds(100), .boot) catch {};
+        bar.modify(.rx_control, 1, 0);
+
+        bar.modify(.tx_queue_control, queue_enable, 1 << 26); // flush TX writeback
+        bar.wait(io, .tx_queue_control, queue_enable, 0, 100) catch |err|
+            log.warn("disabling TX queue: {t}", .{err});
+        bar.modify(.tx_dma_control, 1, 0);
+        bar.flush();
+    }
+};
+
+pub const Nic = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    vfio: Vfio,
+    dma: *Dma,
+    pool: Pool = .{},
+    ports: [2]Port,
+    stopping: *const std.atomic.Value(bool),
+
+    pub fn init(
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        bdf: [2][:0]const u8,
+        stopping: *const std.atomic.Value(bool),
+    ) !*Nic {
+        const builtin = @import("builtin");
+        if (comptime builtin.os.tag != .linux or builtin.cpu.arch != .x86_64)
+            return error.UnsupportedX550Host;
+
+        const self = try alloc.create(Nic);
+        errdefer alloc.destroy(self);
+        const vfio = try Vfio.init(bdf, @sizeOf(Dma));
+
+        const dma: *Dma = @ptrCast(@alignCast(vfio.dma.?.ptr));
+        self.* = .{
+            .alloc = alloc,
+            .io = io,
+            .vfio = vfio,
+            .dma = dma,
+            .ports = .{
+                .{ .bar = .init(vfio.devices[0].bar.?) },
+                .{ .bar = .init(vfio.devices[1].bar.?) },
+            },
+            .stopping = stopping,
+        };
+        errdefer self.vfio.deinit();
+
+        for (&self.pool.frames, 0..) |*frame, i| {
+            frame.previous = if (i == 0) null else @intCast(i - 1);
+        }
+        self.pool.free = frame_count - 1;
+
+        var configured: usize = 0;
+        errdefer for (self.ports[0..configured]) |*port| port.stop(io);
+        for (&self.ports, 0..) |*port, i| {
+            for (&port.rx_buffers, &dma.rx[i]) |*slot, *descriptor| {
+                slot.* = self.pool.pop(io, .rx, if (i == 0) .wan else .lan).?;
+                descriptor.post(frameDma(slot.*));
+            }
+
+            try self.vfio.devices[i].enableDma();
+            port.irq_event = try self.vfio.devices[i].enableInterrupt();
+            configured += 1;
+            port.configure(
+                io,
+                dmaAddress(dma, &dma.rx[i]),
+                dmaAddress(dma, &dma.tx[i]),
+            ) catch |err| {
+                log.err("{s} port initialization: {t}", .{ bdf[i], err });
+                return err;
+            };
+            log.info("{s} station MAC {x}", .{ bdf[i], &port.mac });
+        }
+        for (&self.ports) |*port| {
+            try port.bar.wait(io, .link_status, link_up, link_up, 15000);
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *Nic) void {
+        for (&self.ports) |*port| port.stop(self.io);
+        self.vfio.deinit();
+        const alloc = self.alloc;
+        alloc.destroy(self);
+    }
+
+    pub fn api(self: *Nic) Api {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .receive = receive,
+                .nextTxBuffer = nextTxBuffer,
+                .macAddress = macAddress,
+                .release = release,
+                .transmit = transmit,
+            },
+        };
+    }
+
+    pub fn reportRxDrops(self: *Nic, iface: IFace) void {
+        const port = &self.ports[@intFromEnum(iface)];
+        const missed = port.bar.read(.missed_packets); // clear on read
+        const queue_drops = port.bar.read(.rx_queue_drops);
+        if (missed != 0) {
+            port.rx_missed += missed;
+            log.warn("{t} NIC RX missed +{d}, total {d}", .{ iface, missed, port.rx_missed });
+        }
+        if (queue_drops != 0) {
+            port.rx_queue_drops += queue_drops;
+            log.warn("{t} NIC RX queue drops +{d}, total {d}", .{ iface, queue_drops, port.rx_queue_drops });
+        }
+    }
+
+    pub fn wait(self: *Nic, iface: IFace, timeout_ms: i32, extra_fd: i32) !bool {
+        const i = @intFromEnum(iface);
+        const port = &self.ports[i];
+
+        // Drain a notification left from the last polling interval before
+        // arming. Leave any notification after the arm queued for poll().
+        var interrupt_count: u64 = undefined;
+        while (true) {
+            const rc = linux.read(port.irq_event, std.mem.asBytes(&interrupt_count).ptr, @sizeOf(u64));
+            switch (linux.errno(rc)) {
+                .SUCCESS, .AGAIN => break,
+                .INTR => if (self.stopping.load(.acquire)) return false,
+                else => |err| return std.posix.unexpectedErrno(err),
+            }
+        }
+
+        port.bar.write(.extended_mask_set0, queue_vector_bit);
+        port.bar.flush();
+        defer port.bar.write(.extended_mask_clear0, queue_vector_bit);
+
+        const rx: *volatile RxDescriptor = &self.dma.rx[i][port.rx_next];
+        if (rx.status & descriptor_done != 0 or self.stopping.load(.acquire)) return false;
+
+        port.tx_mutex.lockUncancelable(self.io);
+        const tx: *volatile TxDescriptor = &self.dma.tx[i][port.tx_head];
+        const tx_ready = port.tx_head != port.tx_tail and tx.status_and_payload_length & descriptor_done != 0;
+        port.tx_mutex.unlock(self.io);
+        if (tx_ready) return false;
+
+        var fds = [_]linux.pollfd{
+            .{ .fd = port.irq_event, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = extra_fd, .events = linux.POLL.IN, .revents = 0 },
+        };
+        switch (linux.errno(linux.poll(&fds, fds.len, timeout_ms))) {
+            .SUCCESS => {},
+            .INTR => return false,
+            else => |err| return std.posix.unexpectedErrno(err),
+        }
+        for (fds) |fd| {
+            if (fd.revents & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL) != 0)
+                return error.X550WakeDescriptorFailed;
+        }
+        return fds[0].revents & linux.POLL.IN != 0;
+    }
+
+    fn dmaAddress(dma: *Dma, object: *const anyopaque) u64 {
+        return dma_base + (@intFromPtr(object) - @intFromPtr(dma));
+    }
+
+    fn frameDma(id: FrameId) u64 {
+        return dma_base + @offsetOf(Dma, "frames") + @as(u64, id) * frame_bytes;
+    }
+
+    fn idOf(self: *Nic, bytes: []u8) FrameId {
+        const address = @intFromPtr(bytes.ptr);
+        const start = @intFromPtr(&self.dma.frames);
+        std.debug.assert(address >= start and address < start + frame_count * frame_bytes);
+        const offset = address - start;
+        std.debug.assert(offset % frame_bytes == 0 and bytes.len <= frame_bytes);
+        return @intCast(offset / frame_bytes);
+    }
+
+    fn macAddress(ctx: *anyopaque, iface: IFace) Mac {
+        const self: *Nic = @ptrCast(@alignCast(ctx));
+        return self.ports[@intFromEnum(iface)].mac;
+    }
+
+    fn nextTxBuffer(ctx: *anyopaque, iface: IFace) []u8 {
+        const self: *Nic = @ptrCast(@alignCast(ctx));
+        const id = self.pool.pop(self.io, .router, iface) orelse
+            @panic("X550 buffer capacity invariant violated");
+        return self.dma.frames[id][0..max_frame_bytes];
+    }
+
+    fn release(ctx: *anyopaque, bytes: []u8) void {
+        const self: *Nic = @ptrCast(@alignCast(ctx));
+        self.pool.push(self.io, self.idOf(bytes), .router);
+    }
+
+    fn receive(ctx: *anyopaque, iface: IFace) ?[]u8 {
+        const self: *Nic = @ptrCast(@alignCast(ctx));
+        const i = @intFromEnum(iface);
+        const port = &self.ports[i];
+        if (port.tx_mutex.tryLock()) {
+            self.reap(i);
+            self.drainPending(i);
+            port.tx_mutex.unlock(self.io);
+        }
+
+        const index = port.rx_next;
+        const desc: *volatile RxDescriptor = &self.dma.rx[i][index];
+        const status = desc.status;
+        if (status & descriptor_done == 0) return null;
+
+        // DD orders device writes. Keep subsequent payload reads after the DD check on x86.
+        asm volatile ("" ::: .{ .memory = true });
+        const length = desc.length;
+        const old = port.rx_buffers[index];
+        const complete = status & end_of_packet != 0;
+        const usable = complete and !port.discard_chain and status & bad_rx_frame == 0 and
+            length >= 14 and length <= max_frame_bytes;
+        port.discard_chain = !complete;
+
+        const replacement = if (usable)
+            self.pool.pop(self.io, .rx, if (iface == .lan) .wan else .lan)
+        else
+            null;
+        port.rx_buffers[index] = replacement orelse old;
+        desc.post(frameDma(port.rx_buffers[index]));
+        port.rx_next +%= 1;
+        port.bar.write(.rx_tail, index);
+
+        if (replacement == null) {
+            port.rx_errors += 1;
+            if (std.math.isPowerOfTwo(port.rx_errors))
+                log.warn("{t} RX frame rejects {d}", .{ iface, port.rx_errors });
+            return null;
+        }
+
+        std.debug.assert(self.pool.frames[old].owner == .rx);
+        self.pool.frames[old].owner = .router;
+        return self.dma.frames[old][0..length];
+    }
+
+    /// Called with the port TX lock held by either forwarding worker.
+    fn reap(self: *Nic, i: usize) void {
+        const port = &self.ports[i];
+        while (port.tx_head != port.tx_tail) {
+            const index = port.tx_head;
+            const desc: *volatile TxDescriptor = &self.dma.tx[i][index];
+            if (desc.status_and_payload_length & descriptor_done == 0) return;
+            asm volatile ("" ::: .{ .memory = true });
+            self.pool.push(self.io, port.tx_buffers[index], .tx);
+            port.tx_head +%= 1;
+        }
+    }
+
+    /// The port TX lock covers both the software queue and the hardware producer.
+    fn drainPending(self: *Nic, i: usize) void {
+        const port = &self.ports[i];
+        const previous_tail = port.tx_tail;
+        while (port.pending_count != 0 and port.tx_tail +% 1 != port.tx_head) {
+            const packet = port.pending[port.pending_head];
+            const id = packet.id;
+            const index = port.tx_tail;
+            const desc: *volatile TxDescriptor = &self.dma.tx[i][index];
+            std.debug.assert(self.pool.frames[id].owner == .pending);
+            self.pool.frames[id].owner = .tx;
+            port.tx_buffers[index] = id;
+            desc.submit(frameDma(id), packet.length);
+
+            port.pending_head +%= 1;
+            port.pending_count -= 1;
+            port.tx_tail +%= 1;
+        }
+        if (port.tx_tail != previous_tail) port.bar.write(.tx_tail, port.tx_tail);
+    }
+
+    fn transmit(ctx: *anyopaque, bytes: []u8) void {
+        const self: *Nic = @ptrCast(@alignCast(ctx));
+        const id = self.idOf(bytes);
+        const frame = &self.pool.frames[id];
+        std.debug.assert(frame.owner == .router and bytes.len >= 14 and bytes.len <= max_frame_bytes);
+        if (self.stopping.load(.acquire)) return self.pool.push(self.io, id, .router);
+
+        const iface = frame.egress;
+        const i = @intFromEnum(iface);
+        const port = &self.ports[i];
+        ControlLog.frame(iface, .tx, bytes, "attempted");
+
+        port.tx_mutex.lockUncancelable(self.io);
+        self.reap(i);
+        if (port.pending_count == pending_capacity) self.drainPending(i);
+        if (port.pending_count == pending_capacity) {
+            port.tx_pending_drops += 1;
+            const drops = port.tx_pending_drops;
+            port.tx_mutex.unlock(self.io);
+
+            self.pool.push(self.io, id, .router);
+            if (std.math.isPowerOfTwo(drops))
+                log.warn("{t} TX queue full drops {d}", .{ iface, drops });
+            return;
+        }
+
+        const slot = port.pending_head +% @as(u8, @intCast(port.pending_count));
+        port.pending[slot] = .{ .id = id, .length = @intCast(bytes.len) };
+        port.pending_count += 1;
+        frame.owner = .pending;
+        self.drainPending(i);
+        port.tx_mutex.unlock(self.io);
+    }
+};
+
+test "X550 forwards without copying and drops arriving frames when TX is full" {
+    const alloc = std.testing.allocator;
+    const registers = try alloc.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), 2 * 0x10000);
+    defer alloc.free(registers);
+    @memset(registers, 0);
+
+    const dma = try alloc.create(Dma);
+    defer alloc.destroy(dma);
+    const driver = try alloc.create(Nic);
+    defer alloc.destroy(driver);
+    var stopping = std.atomic.Value(bool).init(false);
+    driver.* = .{
+        .alloc = alloc,
+        .io = std.testing.io,
+        .vfio = undefined,
+        .dma = dma,
+        .ports = .{
+            .{ .bar = .init(registers[0..0x10000]) },
+            .{ .bar = .init(registers[0x10000..]) },
+        },
+        .stopping = &stopping,
+    };
+
+    for (0..tx_capacity + 3) |i| {
+        driver.pool.frames[i].owner = .router;
+        driver.pool.push(driver.io, @intCast(i), .router);
+    }
+    const nic = driver.api();
+
+    for ([_]IFace{ .lan, .wan }, 0..) |iface, ingress| {
+        const egress = 1 - ingress;
+        const id = driver.pool.pop(driver.io, .rx, if (iface == .lan) .wan else .lan).?;
+        const last = ring_size - 1;
+        driver.ports[ingress].rx_next = last;
+        driver.ports[ingress].rx_buffers[last] = id;
+        driver.ports[egress].tx_head = last;
+        driver.ports[egress].tx_tail = last;
+        @memset(dma.frames[id][0..60], 0x11);
+        dma.rx[ingress][last].length = 60;
+        dma.rx[ingress][last].status = descriptor_done | end_of_packet;
+        dma.rx[ingress][0].status = 0;
+
+        const packet = nic.receive(iface).?;
+        try std.testing.expectEqual(@intFromPtr(&dma.frames[id]), @intFromPtr(packet.ptr));
+        try std.testing.expect(driver.ports[ingress].rx_buffers[last] != id);
+        try std.testing.expectEqual(@as(u32, last), driver.ports[ingress].bar.read(.rx_tail));
+        try std.testing.expectEqualSlices(u8, &(@as([60]u8, @splat(0x11))), packet);
+
+        nic.transmit(packet[0..54]);
+        try std.testing.expectEqual(Nic.frameDma(id), dma.tx[egress][last].address);
+        try std.testing.expectEqual(@as(u32, 54 << 14), dma.tx[egress][last].status_and_payload_length);
+        try std.testing.expectEqual(@as(u32, 0), driver.ports[egress].bar.read(.tx_tail));
+        try std.testing.expectEqual(Owner.tx, driver.pool.frames[id].owner);
+
+        driver.ports[egress].tx_mutex.lockUncancelable(driver.io);
+        driver.reap(egress);
+        const owner_before_done = driver.pool.frames[id].owner;
+        dma.tx[egress][last].status_and_payload_length |= descriptor_done;
+        driver.reap(egress);
+        driver.ports[egress].tx_mutex.unlock(driver.io);
+
+        try std.testing.expectEqual(Owner.tx, owner_before_done);
+        try std.testing.expectEqual(Owner.free, driver.pool.frames[id].owner);
+        const outgoing = nic.nextTxBuffer(iface);
+        try std.testing.expectEqual(@intFromPtr(packet.ptr), @intFromPtr(outgoing.ptr));
+        try std.testing.expectEqual(iface, driver.pool.frames[id].egress);
+        try std.testing.expectEqual(@as(usize, max_frame_bytes), outgoing.len);
+        nic.release(outgoing);
+    }
+
+    const port = &driver.ports[@intFromEnum(IFace.lan)];
+    const first_descriptor = port.tx_tail;
+    var oldest_pending: FrameId = undefined;
+    var rejected: FrameId = undefined;
+    for (0..tx_capacity + 1) |i| {
+        const packet = nic.nextTxBuffer(.lan);
+        const id = driver.idOf(packet);
+        if (i == ring_size - 1) oldest_pending = id;
+        if (i == tx_capacity) rejected = id;
+        nic.transmit(packet[0..60]);
+    }
+
+    try std.testing.expectEqual(pending_capacity, port.pending_count);
+    try std.testing.expectEqual(@as(u64, 1), port.tx_pending_drops);
+    try std.testing.expectEqual(Owner.pending, driver.pool.frames[oldest_pending].owner);
+    try std.testing.expectEqual(Owner.free, driver.pool.frames[rejected].owner);
+    const first_hardware = port.tx_buffers[first_descriptor];
+    try std.testing.expectEqual(Owner.tx, driver.pool.frames[first_hardware].owner);
+
+    dma.tx[0][first_descriptor].status_and_payload_length |= descriptor_done;
+    try std.testing.expect(nic.receive(.lan) == null);
+    try std.testing.expectEqual(Owner.free, driver.pool.frames[first_hardware].owner);
+    try std.testing.expectEqual(Owner.tx, driver.pool.frames[oldest_pending].owner);
+    try std.testing.expectEqual(pending_capacity - 1, port.pending_count);
+
+    const irq = linux.eventfd(1, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(irq));
+    defer _ = linux.close(@intCast(irq));
+    const extra = linux.eventfd(1, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(extra));
+    defer _ = linux.close(@intCast(extra));
+    port.irq_event = @intCast(irq);
+
+    // Ignore stale MSI-X notifications and let an already-readable DNS fd wake us.
+    try std.testing.expect(!try driver.wait(.lan, 100, @intCast(extra)));
+    try std.testing.expectEqual(@as(u32, queue_vector_bit), port.bar.read(.extended_mask_set0));
+    try std.testing.expectEqual(@as(u32, queue_vector_bit), port.bar.read(.extended_mask_clear0));
+
+    // A descriptor completed while we armed interrupts must keep us out of poll.
+    dma.rx[0][port.rx_next].status = descriptor_done;
+    try std.testing.expect(!try driver.wait(.lan, 100, -1));
+}
