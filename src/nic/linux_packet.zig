@@ -87,6 +87,32 @@ const Port = struct {
         if (std.math.isPowerOfTwo(count))
             log.warn("{t} dropped {d} frames, latest reason {s}", .{ iface, count, reason });
     }
+
+    fn growRxBuffer(self: Port, name: []const u8) !void {
+        const target_bytes: c_int = 1024 * 1024;
+        var effective_bytes: c_int = 0;
+        const effective = std.mem.asBytes(&effective_bytes);
+        var len: linux.socklen_t = effective.len;
+        _ = try checked(linux.getsockopt(self.fd, linux.SOL.SOCKET, linux.SO.RCVBUF, effective, &len));
+
+        if (effective_bytes < target_bytes) {
+            // Linux doubles the request for socket memory accounting, after applying rmem_max.
+            const request = std.mem.asBytes(&@as(c_int, target_bytes / 2));
+            _ = try checked(linux.setsockopt(self.fd, linux.SOL.SOCKET, linux.SO.RCVBUF, request, request.len));
+            _ = try checked(linux.getsockopt(self.fd, linux.SOL.SOCKET, linux.SO.RCVBUF, effective, &len));
+        }
+
+        if (effective_bytes < target_bytes) {
+            log.warn("{s} RX socket buffer capped at {d} bytes, wanted {d}", .{
+                name,
+                effective_bytes,
+                target_bytes,
+            });
+        } else {
+            log.info("{s} RX socket buffer {d} bytes", .{ name, effective_bytes });
+        }
+    }
+
     fn reportRxDrops(self: *Port, name: []const u8) void {
         // PACKET_STATISTICS returns counters since the previous read and resets them.
         var stats: extern struct { packets: u32, drops: u32 } = undefined;
@@ -147,6 +173,7 @@ pub const Nic = struct {
                 return err;
             };
             errdefer _ = linux.close(port.fd);
+            try port.growRxBuffer(name);
             port.tx = try alloc.alloc([]u8, tx_queue_capacity);
             errdefer alloc.free(port.tx);
             port.tx_wake = @intCast(try checked(linux.eventfd(0, linux.EFD.NONBLOCK | linux.EFD.CLOEXEC)));
