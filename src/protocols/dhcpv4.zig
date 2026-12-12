@@ -691,9 +691,14 @@ pub fn handle(
                         .expiration_deadline = sent_at.addDuration(lifetime),
                     });
                     wan_transaction.* = null;
-                    ControlLog.event(.dhcp, iface, "lease_{s} xid=0x{x:0>8} ip={f} mask={f} gateway={f} server={f} t1_s={d} t2_s={d} lease_s={d}", .{
-                        if (renewing) "renewed" else "bound", xid,                   ControlLog.ip(offered_ip), ControlLog.ip(mask),
-                        ControlLog.ip(gateway),               ControlLog.ip(server), t1.toSeconds(),            t2.toSeconds(),
+                    if (!renewing) ControlLog.event(.dhcp, iface, "lease_bound xid=0x{x:0>8} ip={f} mask={f} gateway={f} server={f} t1_s={d} t2_s={d} lease_s={d}", .{
+                        xid,
+                        ControlLog.ip(offered_ip),
+                        ControlLog.ip(mask),
+                        ControlLog.ip(gateway),
+                        ControlLog.ip(server),
+                        t1.toSeconds(),
+                        t2.toSeconds(),
                         lifetime.toSeconds(),
                     });
                 },
@@ -708,7 +713,6 @@ pub fn handle(
                         !isUsableWanAddress(offered_ip))
                         return ignore(buffer, device, iface, xid, "unexpected_offer");
 
-                    ControlLog.event(.dhcp, iface, "offer_selected xid=0x{x:0>8} ip={f} server={f}", .{ xid, ControlLog.ip(offered_ip), ControlLog.ip(server) });
                     transaction.requested_ip = offered_ip;
                     transaction.expected_server = server;
                     transaction.next_send = .zero;
@@ -874,12 +878,6 @@ pub fn tickWan(io: std.Io, device: NicApi) !void {
         if (mac == null) tx.arp_target = next_hop;
     }
 
-    const phase: []const u8 = if (lease != null)
-        (if (tx.broadcast) "rebinding" else "renewing")
-    else if (tx.kind == .discover) "selecting" else "requesting";
-    ControlLog.event(.dhcp, .wan, "attempt phase={s} xid=0x{x:0>8} next_ms={d} arp_target={f}", .{
-        phase, tx.xid, now.durationTo(next_send).toMilliseconds(), ControlLog.ip(tx.arp_target),
-    });
     transaction.next_send = next_send;
     try transmit(device, .wan, tx);
 

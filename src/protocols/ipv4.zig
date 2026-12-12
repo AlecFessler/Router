@@ -222,7 +222,6 @@ pub fn handle(
         if (!should_forward) {
             if (iface == .wan) WanIngress.record(
                 if (!view.fieldCmp(.dst, .{ .eq = lease.ip })) .foreign_destination else .invalid_source,
-                view,
             );
             return buffer.release(device);
         }
@@ -250,7 +249,7 @@ pub fn handle(
         .tcp => try Tcp.handle(buffer, device, ingress, views),
         .udp => try Udp.handle(buffer, device, ingress, views),
         else => {
-            if (iface == .wan) WanIngress.record(.unsupported_protocol, view);
+            if (iface == .wan) WanIngress.record(.unsupported_protocol);
             Router.Debug.Unhandled.report(
                 iface,
                 "IPv4: packet with protocol: {f} unhandled",
@@ -335,14 +334,14 @@ pub fn forwardNat(
         },
         .wan => {
             if (!ip_view.fieldCmp(.dst, .{ .eq = lease.ip })) {
-                WanIngress.record(.foreign_destination, ip_view.*);
+                WanIngress.record(.foreign_destination);
                 return buffer.release(device);
             }
 
             // A source on the LAN, on the router itself, or in non-routable
             // space cannot legitimately arrive from the WAN (RFC 2827/BCP 38).
             if (classifyDestination(ip_view.get(.src)) != .wan) {
-                WanIngress.record(.invalid_source, ip_view.*);
+                WanIngress.record(.invalid_source);
                 return buffer.release(device);
             }
 
@@ -353,7 +352,7 @@ pub fn forwardNat(
             };
 
             const inside, const mapping = nat_table.inboundEntry(key) orelse {
-                WanIngress.record(.no_mapping, ip_view.*);
+                WanIngress.record(.no_mapping);
                 return buffer.release(device);
             };
 
@@ -362,7 +361,7 @@ pub fn forwardNat(
                 .port = if (inside.protocol == .icmp) inside.port else transport_view.get(fields.lan),
             };
             if (!inside.permitsReply(mapping, source_peer)) {
-                WanIngress.record(.peer_filtered, ip_view.*);
+                WanIngress.record(.peer_filtered);
                 return buffer.release(device);
             }
 

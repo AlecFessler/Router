@@ -1,12 +1,7 @@
 const std = @import("std");
-const Router = @import("router");
-
-const IPv4PacketView = Router.Protocols.IPv4.IPv4PacketView;
-
-const formatIp = Router.Debug.ControlLog.ip;
 
 const log = std.log.scoped(.wan_ingress);
-const details_per_interval = 3;
+const report_interval_ms = 60 * std.time.ms_per_s;
 
 pub const Reason = enum {
     no_mapping,
@@ -18,8 +13,9 @@ pub const Reason = enum {
     local_echo,
 };
 
-// Only the WAN worker updates these counters in the packet-socket runtime.
+// Only the WAN worker updates these counters.
 pub threadlocal var enabled = false;
+threadlocal var next_report_ms: i64 = 0;
 threadlocal var counts: [std.meta.fields(Reason).len]Counts = @splat(.{});
 
 const Counts = struct {
@@ -27,56 +23,28 @@ const Counts = struct {
     total: u64 = 0,
 };
 
-pub fn record(reason: Reason, ip: IPv4PacketView) void {
+pub fn record(reason: Reason) void {
     if (!enabled) return;
 
     const count = &counts[@intFromEnum(reason)];
     count.interval += 1;
     count.total += 1;
-    if (count.interval > details_per_interval) return;
+}
 
-    const protocol = ip.get(.protocol);
-    const payload = ip.get(.payload);
-    const offset = ip.get(.fragment_offset);
-    const ports = offset == 0 and payload.len >= 4 and (protocol == .tcp or protocol == .udp);
-    const tcp_flags: ?u9 = if (offset == 0 and payload.len >= 14 and protocol == .tcp)
-        (@as(u9, payload[12] & 1) << 8) | payload[13]
-    else
-        null;
-    const icmp_type: ?u8 = if (offset == 0 and payload.len >= 1 and protocol == .icmp)
-        payload[0]
-    else
-        null;
-    log.info(
-        "reason={t} protocol={d} src={f} dst={f} src_port={?d} dst_port={?d} " ++
-            "tcp_flags={?x} icmp_type={?d} ip_id={d} fragment_offset={d} more_fragments={} total={d}",
-        .{
-            reason,
-            @intFromEnum(protocol),
-            formatIp(ip.get(.src)),
-            formatIp(ip.get(.dst)),
-            if (ports) std.mem.readInt(u16, payload[0..2], .big) else @as(?u16, null),
-            if (ports) std.mem.readInt(u16, payload[2..4], .big) else @as(?u16, null),
-            tcp_flags,
-            icmp_type,
-            ip.get(.identification),
-            @as(u16, offset) * 8,
-            ip.get(.more_fragments),
-            count.total,
-        },
-    );
+pub fn report(now_ms: i64) void {
+    if (next_report_ms == 0) next_report_ms = now_ms + report_interval_ms;
+    if (now_ms < next_report_ms) return;
+
+    next_report_ms = now_ms + report_interval_ms;
+    flush();
 }
 
 pub fn flush() void {
     for (&counts, 0..) |*count, i| {
-        if (count.interval > details_per_interval) {
-            const reason: Reason = @enumFromInt(i);
-            log.info("reason={t} suppressed={d} total={d}", .{
-                reason,
-                count.interval - details_per_interval,
-                count.total,
-            });
-        }
+        if (count.interval == 0) continue;
+
+        const reason: Reason = @enumFromInt(i);
+        log.info("reason={t} packets={d} total={d}", .{ reason, count.interval, count.total });
         count.interval = 0;
     }
 }

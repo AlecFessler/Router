@@ -86,7 +86,7 @@ pub fn handle(
         );
     }
     if (message_type != .echo_request or !addressed_to_me) {
-        if (iface == .wan) WanIngress.record(.foreign_destination, ip_view.*);
+        if (iface == .wan) WanIngress.record(.foreign_destination);
         return buffer.release(device);
     }
 
@@ -98,11 +98,11 @@ pub fn handle(
         sender_class == .multicast or
         sender_class == .drop)
     {
-        if (iface == .wan) WanIngress.record(.invalid_source, ip_view.*);
+        if (iface == .wan) WanIngress.record(.invalid_source);
         return buffer.release(device);
     }
 
-    if (iface == .wan) WanIngress.record(.local_echo, ip_view.*);
+    if (iface == .wan) WanIngress.record(.local_echo);
 
     const bytes = buffer.bytes();
     const frame_len = bytes.len - ethernet_view.get(.payload).len + ip_view.get(.total_length);

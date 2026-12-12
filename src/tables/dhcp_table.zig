@@ -327,9 +327,6 @@ pub const DhcpTable = struct {
         }
         self.freePending(index);
         self.table.set(index, entry);
-        ControlLog.event(.dhcp, .lan, "lease_{t} ip={f} mac={x} duration_s={d}", .{
-            entry.state, ControlLog.ip(entry.ip), &mac, duration.toSeconds(),
-        });
     }
 
     pub fn offer(
@@ -472,9 +469,6 @@ pub const DhcpTable = struct {
                 self.table.items(.deadline)[index] = now_real.addDuration(offer_duration);
                 if (entry.probe.?.kind == .offer) {
                     self.table.items(.offered_vlan_tags)[index] = entry.probe.?.request.vlan_tags;
-                    ControlLog.event(.dhcp, .lan, "lease_offered ip={f} mac={x} duration_s={d}", .{
-                        ControlLog.ip(entry.ip), &entry.mac, offer_duration.toSeconds(),
-                    });
                 }
                 return entry;
             }
@@ -515,8 +509,8 @@ pub const DhcpTable = struct {
         if (entry.offered_vlan_tags) |tags| self.alloc.free(tags);
         entry.offered_vlan_tags = null;
         self.table.set(index, entry);
-        ControlLog.event(.dhcp, .lan, "lease_{s} ip={f} mac={x} duration_s={d}", .{
-            if (renewing) "renewed" else "bound", ControlLog.ip(ip), &mac, duration.toSeconds(),
+        if (!renewing) ControlLog.event(.dhcp, .lan, "lease_bound ip={f} mac={x} duration_s={d}", .{
+            ControlLog.ip(ip), &mac, duration.toSeconds(),
         });
     }
 

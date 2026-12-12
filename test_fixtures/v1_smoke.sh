@@ -117,15 +117,13 @@ for n in 1 2 3 4 5 6 7 8; do
     lan busybox arping -f -c 1 -w 3 -I phone.7 -s 192.168.86.200 192.168.86.1 >>arping.log
 done
 events=router-events.log
-test "$(grep -c 'arp iface=lan rx request sender=192.168.86.200 .* target=192.168.86.1 .* vlan=7 result=received' "$events")" -eq 8
-test "$(grep -c 'arp iface=lan tx reply sender=192.168.86.1 .* target=192.168.86.200 .* vlan=7 result=sent' "$events")" -eq 8
+test "$(grep -c 'Unicast reply from 192.168.86.1' arping.log)" -eq 8
 
 lan ping -4 -c 3 -W 1 198.51.100.1
 lan busybox nslookup -type=A v1.test 192.168.86.1 | grep -F 'Address: 198.51.100.1'
 if [ -n "$dns_test" ]; then
     lan python3 "$dns_test"
-    grep -q 'blocked client=192.168.86.* name=img.blocked.v1.test type=1 transport=udp' dns.log
-    grep -q 'blocked client=192.168.86.* name=img.blocked.v1.test type=28 transport=tcp' dns.log
+    if grep -q 'blocked client=' dns.log; then exit 1; fi
     if grep -E 'query.*img.blocked.v1.test ' isp.log; then exit 1; fi
 fi
 lan curl -4 --noproxy '*' --max-time 5 -fsS http://198.51.100.1:8080/payload -o received
@@ -138,18 +136,13 @@ lan ping -4 -c 1 -W 1 198.51.100.1
 kill -TERM "$router"
 wait "$router"
 test "$(stat -c %a "$events")" = 600
-for exchange in 'wan tx discover' 'wan rx offer' 'wan tx request' 'wan rx ack' \
-                'lan rx discover' 'lan tx offer' 'lan rx request' 'lan tx ack'; do
-    grep -q "dhcp iface=$exchange xid=0x" "$events"
-done
 grep -q 'dhcp iface=wan lease_bound .*ip=198.51.100.25 .*gateway=198.51.100.1' "$events"
-grep -q 'dhcp iface=wan lease_renewed .*ip=198.51.100.25' "$events"
 for lease in phone.lease tablet.lease; do
     grep -Fq "dhcp iface=lan lease_bound ip=$(cat "$lease") " "$events"
 done
-grep -q 'arp iface=wan tx request .*target=198.51.100.1 ' "$events"
-grep -q 'arp iface=wan rx reply sender=198.51.100.1 ' "$events"
-grep -q 'arp iface=wan learned ip=198.51.100.1 ' "$events"
+if grep -E ' (arp|dhcp) iface=(lan|wan) (rx |tx |learned |lease_renewed )' "$events"; then
+    exit 1
+fi
 
 "$binary" lan wan >>router.log 2>&1 & router=$!
 until [ "$(grep -c ' cutover start ' "$events")" -eq 2 ]; do sleep 0.05; done

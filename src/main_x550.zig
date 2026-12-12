@@ -5,6 +5,7 @@ const Router = @import("router");
 const Arp = Router.Protocols.Arp;
 const ControlLog = Router.Debug.ControlLog;
 const DHCPv4 = Router.Protocols.DHCPv4;
+const Dns = Router.Protocols.Dns;
 const Ethernet = Router.Protocols.Ethernet;
 const IFace = Router.Nic.Api.IFace;
 const Runtime = Router.Runtime;
@@ -26,39 +27,7 @@ fn stop(_: std.posix.SIG) callconv(.c) void {
     stopping.store(true, .release);
 }
 
-fn workerCpuUs() i64 {
-    var time: linux.timespec = undefined;
-    if (linux.clock_gettime(.THREAD_CPUTIME_ID, &time) != 0) return 0;
-    return time.sec * std.time.us_per_s + @divTrunc(time.nsec, std.time.ns_per_us);
-}
-
-const Perf = struct {
-    rx_frames: u64 = 0,
-    rx_bytes: u64 = 0,
-    samples: u64 = 0,
-    max_ns: u64 = 0,
-    ns_buckets: [64]u64 = @splat(0),
-
-    fn observe(self: *Perf, ns: u64) void {
-        const bucket = if (ns <= 1) 0 else @bitSizeOf(u64) - @clz(ns - 1);
-        self.ns_buckets[@min(bucket, self.ns_buckets.len - 1)] += 1;
-        self.samples += 1;
-        self.max_ns = @max(self.max_ns, ns);
-    }
-
-    fn percentile(self: Perf, percent: u64) ?u64 {
-        if (self.samples == 0) return null;
-        const rank = (self.samples * percent + 99) / 100;
-        var seen: u64 = 0;
-        for (self.ns_buckets, 0..) |count, bucket| {
-            seen += count;
-            if (seen >= rank) return @min(self.max_ns, @as(u64, 1) << @intCast(bucket));
-        }
-        unreachable;
-    }
-};
-
-fn run(io: std.Io, driver: *X550.Nic, iface: IFace) void {
+fn run(io: std.Io, driver: *X550.Nic, comptime iface: IFace) !void {
     const nic = driver.api();
     const fragment_table = switch (iface) {
         .lan => &State.lan_fragment_table,
@@ -72,17 +41,12 @@ fn run(io: std.Io, driver: *X550.Nic, iface: IFace) void {
     var tx_high_water: usize = 0;
     var tx_drops: u64 = 0;
     var errors: usize = 0;
-    var perf: Perf = .{};
-    var perf_start = std.Io.Timestamp.now(io, .boot).toMicroseconds();
-    var previous_tx: X550.Nic.TransmitTotals = .{};
-    var sample_counter: u6 = 0;
-    var previous_cpu_us = workerCpuUs();
 
     while (!stopping.load(.acquire)) {
-        const now_us = std.Io.Timestamp.now(io, .boot).toMicroseconds();
-        const now = @divTrunc(now_us, std.time.us_per_ms);
+        const now = std.Io.Timestamp.now(io, .boot).toMilliseconds();
         if (now >= next_rx_sample) {
             next_rx_sample = now + 1000;
+            driver.reportLink(iface);
             driver.reportRxDrops(iface);
             const fragments = fragment_table.stats;
             if (!std.meta.eql(fragments, previous_fragments)) {
@@ -110,49 +74,18 @@ fn run(io: std.Io, driver: *X550.Nic, iface: IFace) void {
                 tx_high_water = tx.high_water;
                 tx_drops = tx.drops;
             }
-            if (iface == .wan) WanIngress.flush();
+            if (iface == .wan) {
+                WanIngress.report(now);
+            } else if (Dns.resolver) |resolver| {
+                resolver.port.reportRxDrops("resolver link");
+            }
         }
 
-        const perf_elapsed = now_us - perf_start;
-        if (perf_elapsed >= 10 * std.time.us_per_s) {
-            const tx = driver.transmitTotals(iface);
-            const cpu_us = workerCpuUs();
-            const elapsed: u64 = @intCast(perf_elapsed);
-            const rx_bps = perf.rx_bytes * (8 * std.time.us_per_s) / elapsed;
-            const tx_bps = (tx.bytes - previous_tx.bytes) * (8 * std.time.us_per_s) / elapsed;
-            std.log.scoped(.router_perf).info(
-                "iface={t} window_us={d} rx_frames={d} tx_frames={d} rx_bps={d} tx_bps={d} " ++
-                    "tx_pending={d} handler_samples={d} handler_p50_ns={?d} handler_p95_ns={?d} " ++
-                    "handler_p99_ns={?d} handler_max_ns={?d} " ++
-                    "worker_cpu_us={d}",
-                .{
-                    iface,
-                    elapsed,
-                    perf.rx_frames,
-                    tx.frames - previous_tx.frames,
-                    rx_bps,
-                    tx_bps,
-                    tx.pending,
-                    perf.samples,
-                    perf.percentile(50),
-                    perf.percentile(95),
-                    perf.percentile(99),
-                    if (perf.samples == 0) null else perf.max_ns,
-                    cpu_us - previous_cpu_us,
-                },
-            );
-            perf = .{};
-            previous_cpu_us = cpu_us;
-            previous_tx = tx;
-            perf_start = now_us;
+        if (iface == .lan) {
+            if (Dns.resolver) |resolver| try Dns.receiveFromResolver(resolver, nic);
         }
 
         if (nic.receive(iface)) |packet| {
-            perf.rx_frames += 1;
-            perf.rx_bytes += packet.len;
-            sample_counter +%= 1;
-            const started = if (sample_counter == 0) std.Io.Timestamp.now(io, .boot) else null;
-            ControlLog.frame(iface, .rx, packet, "received");
             var views: ViewStack = .{};
             Ethernet.handle(.{ .nic = packet }, nic, iface, &views) catch |err| {
                 nic.release(packet);
@@ -160,10 +93,6 @@ fn run(io: std.Io, driver: *X550.Nic, iface: IFace) void {
                 if (std.math.isPowerOfTwo(errors))
                     std.log.warn("{t} handler errors {d}, latest {t}", .{ iface, errors, err });
             };
-            if (started) |start| {
-                const duration = start.untilNow(io, .boot).toNanoseconds();
-                if (duration >= 0) perf.observe(@intCast(duration));
-            }
         } else {
             std.atomic.spinLoopHint();
         }
@@ -186,7 +115,7 @@ fn runWan(io: std.Io, driver: *X550.Nic, mask: linux.cpu_set_t, ready: *std.Io.E
         return;
     };
     ready.set(io);
-    run(io, driver, .wan);
+    run(io, driver, .wan) catch unreachable;
 }
 
 fn notifyReady(path: []const u8) !void {
@@ -220,8 +149,9 @@ pub fn main(init: std.process.Init) !void {
     const lan_cpu_arg = args.next();
     const wan_cpu_arg = args.next();
     const config_path = args.next();
+    const dns_link = args.next();
     if (lan == null or wan == null or lan_cpu_arg == null or wan_cpu_arg == null or args.next() != null) {
-        std.debug.print("Usage: router-x550 <lan-pci-bdf> <wan-pci-bdf> <lan-cpu> <wan-cpu> [config.json]\n", .{});
+        std.debug.print("Usage: router-x550 <lan-pci-bdf> <wan-pci-bdf> <lan-cpu> <wan-cpu> [config.json [dns-interface]]\n", .{});
         return error.InvalidArguments;
     }
 
@@ -275,6 +205,16 @@ pub fn main(init: std.process.Init) !void {
     );
     defer driver.deinit();
 
+    var resolver: Dns.ResolverLink = undefined;
+    if (dns_link) |name| {
+        resolver = try Dns.ResolverLink.open(name);
+        Dns.resolver = &resolver;
+    }
+    defer if (Dns.resolver) |link| {
+        Dns.resolver = null;
+        link.close();
+    };
+
     Router.Debug.Cli.enabled = false;
     const nic = driver.api();
     defer State.closePersistent();
@@ -311,5 +251,5 @@ pub fn main(init: std.process.Init) !void {
     ready.waitUncancelable(init.io);
     if (affinity_failed.load(.acquire)) return error.CannotPinWanWorker;
     if (init.minimal.environ.getPosix("NOTIFY_SOCKET")) |path| try notifyReady(path);
-    run(init.io, driver, .lan);
+    try run(init.io, driver, .lan);
 }

@@ -4,7 +4,6 @@ const Router = @import("router");
 
 const Api = Router.Nic.Api.Api;
 const Bar = Router.Nic.X550.Registers.Bar;
-const ControlLog = Router.Debug.ControlLog;
 const IFace = Router.Nic.Api.IFace;
 const Mac = Router.Protocols.Ethernet.Mac;
 const Phy = Router.Nic.X550.Phy;
@@ -130,6 +129,39 @@ const Pool = struct {
     }
 };
 
+const Link = struct {
+    up: bool,
+    speed_mbps: ?u16 = null,
+
+    fn decode(status: u32) Link {
+        if (status & link_up == 0) return .{ .up = false };
+
+        // LINKS uses bit 27 to distinguish 2.5G and 5G from the base rates.
+        const speed_code: u2 = @truncate(status >> 28);
+        const nonstandard = status & (1 << 27) != 0;
+        return .{
+            .up = true,
+            .speed_mbps = switch (speed_code) {
+                1 => if (nonstandard) 5000 else 100,
+                2 => if (nonstandard) null else 1000,
+                3 => if (nonstandard) 2500 else 10000,
+                0 => null,
+            },
+        };
+    }
+};
+
+test "X550 link status decodes negotiated speeds only while online" {
+    const extended = 1 << 27;
+    try std.testing.expectEqual(Link{ .up = false }, Link.decode(3 << 28));
+    try std.testing.expectEqual(Link{ .up = true }, Link.decode(link_up));
+    try std.testing.expectEqual(Link{ .up = true, .speed_mbps = 100 }, Link.decode(link_up | (1 << 28)));
+    try std.testing.expectEqual(Link{ .up = true, .speed_mbps = 1000 }, Link.decode(link_up | (2 << 28)));
+    try std.testing.expectEqual(Link{ .up = true, .speed_mbps = 10000 }, Link.decode(link_up | (3 << 28)));
+    try std.testing.expectEqual(Link{ .up = true, .speed_mbps = 2500 }, Link.decode(link_up | (3 << 28) | extended));
+    try std.testing.expectEqual(Link{ .up = true, .speed_mbps = 5000 }, Link.decode(link_up | (1 << 28) | extended));
+}
+
 const Port = struct {
     bar: Bar,
     irq_event: i32 = -1,
@@ -146,10 +178,9 @@ const Port = struct {
     rx_errors: u64 = 0,
     rx_missed: u64 = 0,
     rx_queue_drops: u64 = 0,
+    last_link: ?Link = null,
     tx_drops: u64 = 0,
     tx_high_water: RingIndex = 0,
-    tx_frames_sent: u64 = 0,
-    tx_bytes_sent: u64 = 0,
 
     fn rxMask(self: *const Port) RingIndex {
         return @intCast(self.rx.len - 1);
@@ -378,6 +409,18 @@ pub const Nic = struct {
         };
     }
 
+    pub fn reportLink(self: *Nic, iface: IFace) void {
+        const port = &self.ports[@intFromEnum(iface)];
+        const link = Link.decode(port.bar.read(.link_status));
+        if (port.last_link) |previous| {
+            if (std.meta.eql(previous, link)) return;
+        }
+        port.last_link = link;
+        log.info("iface={t} link={s} speed_mbps={?d}", .{
+            iface, if (link.up) "up" else "down", link.speed_mbps,
+        });
+    }
+
     pub fn reportRxDrops(self: *Nic, iface: IFace) void {
         const port = &self.ports[@intFromEnum(iface)];
         const missed = port.bar.read(.missed_packets); // clear on read
@@ -438,8 +481,6 @@ pub const Nic = struct {
     }
 
     pub const TransmitTotals = struct {
-        frames: u64 = 0,
-        bytes: u64 = 0,
         pending: usize = 0,
         high_water: usize = 0,
         drops: u64 = 0,
@@ -450,8 +491,6 @@ pub const Nic = struct {
         port.tx_mutex.lockUncancelable(self.io);
         defer port.tx_mutex.unlock(self.io);
         return .{
-            .frames = port.tx_frames_sent,
-            .bytes = port.tx_bytes_sent,
             .pending = (port.tx_tail -% port.tx_head) & port.txMask(),
             .high_water = port.tx_high_water,
             .drops = port.tx_drops,
@@ -559,7 +598,6 @@ pub const Nic = struct {
         const iface = frame.egress;
         const port_number = @intFromEnum(iface);
         const port = &self.ports[port_number];
-        ControlLog.frame(iface, .tx, bytes, "attempted");
 
         port.tx_mutex.lockUncancelable(self.io);
         self.reap(port_number);
@@ -582,8 +620,6 @@ pub const Nic = struct {
         descriptor.submit(frameDma(id), @intCast(bytes.len));
         port.tx_tail = next;
         port.tx_high_water = @max(port.tx_high_water, (next -% port.tx_head) & port.txMask());
-        port.tx_frames_sent += 1;
-        port.tx_bytes_sent += @max(bytes.len, 60);
         port.bar.write(.tx_tail, next);
 
         port.tx_mutex.unlock(self.io);

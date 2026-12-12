@@ -100,7 +100,7 @@ fn writeFrame(io: std.Io, fd: i32, msg: []const u8, deadline: i64) !void {
     try transfer(io, true, fd, msg, deadline);
 }
 
-fn answer(ctx: *Context, transport: Transport, client: net.IpAddress, query: []u8, out: []u8) ![]u8 {
+fn answer(ctx: *Context, transport: Transport, query: []u8, out: []u8) ![]u8 {
     if (query.len < 12 or query[2] & 0x80 != 0) return error.InvalidQuery;
     const question = Question.parse(query) catch {
         @memcpy(out[0..2], query[0..2]);
@@ -111,12 +111,7 @@ fn answer(ctx: *Context, transport: Transport, client: net.IpAddress, query: []u
     ctx.lock.lockSharedUncancelable(ctx.io);
     const blocked = ctx.list.matches(question.name());
     ctx.lock.unlockShared(ctx.io);
-    if (blocked) {
-        std.log.info("unix_ms={d} blocked client={f} name={s} type={d} transport={t}", .{
-            std.Io.Timestamp.now(ctx.io, .real).toMilliseconds(), client, question.name(), question.fields.get(.qtype), transport,
-        });
-        return question.answer(out, 0);
-    }
+    if (blocked) return question.answer(out, 0);
 
     const original = query[0..2].*;
     ctx.io.random(query[0..2]);
@@ -174,7 +169,7 @@ fn udpLoop(ctx: *Context, socket: net.Socket) void {
             std.process.exit(1);
         };
         if (msg.flags.trunc) continue;
-        const reply = answer(ctx, .udp, msg.from, msg.data, &out) catch continue;
+        const reply = answer(ctx, .udp, msg.data, &out) catch continue;
         socket.send(ctx.io, &msg.from, reply) catch {};
     }
 }
@@ -186,7 +181,7 @@ fn tcpWorker(ctx: *Context, stream: net.Stream) void {
     var out: [65535]u8 = undefined;
     while (true) {
         const query = readFrame(ctx.io, stream.socket.handle, &query_buf, now(ctx.io) + 15000) catch return;
-        const reply = answer(ctx, .tcp, stream.socket.address, query, &out) catch return;
+        const reply = answer(ctx, .tcp, query, &out) catch return;
         writeFrame(ctx.io, stream.socket.handle, reply, now(ctx.io) + 5000) catch return;
     }
 }

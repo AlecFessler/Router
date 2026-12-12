@@ -69,9 +69,9 @@ pub fn ip(bytes: ?[4]u8) Address {
     return .{ .bytes = bytes };
 }
 
-pub const Direction = enum { rx, tx, rx_drop, tx_failed };
+pub const Direction = enum { rx_drop, tx_failed };
 
-/// Called while the NIC still owns the bytes, including a DHCP request sent after an ARP wait.
+/// Log an ARP or DHCP frame rejected by the NIC backend.
 pub fn frame(iface: IFace, direction: Direction, bytes: []const u8, result: []const u8) void {
     if (output == null or bytes.len < 14) return;
     var offset: usize = 12;

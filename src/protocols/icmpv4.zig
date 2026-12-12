@@ -92,7 +92,7 @@ pub fn handle(
             try TimeExceeded.handle(buffer, device, iface, views);
         },
         else => {
-            if (iface == .wan) WanIngress.record(.unsupported_icmp, views.getView(.ipv4).*);
+            if (iface == .wan) WanIngress.record(.unsupported_icmp);
             Router.Debug.Unhandled.report(
                 iface,
                 "ICMPv4: packet with type: {f} unhandled",
@@ -155,11 +155,11 @@ pub fn forwardQuotedError(
     const egress, const next_hop = switch (iface) {
         .wan => wan: {
             if (!outer.fieldCmp(.dst, .{ .eq = lease.ip })) {
-                WanIngress.record(.foreign_destination, outer.*);
+                WanIngress.record(.foreign_destination);
                 return buffer.release(device);
             }
             if (!quote.fieldCmp(.src, .{ .eq = lease.ip })) {
-                WanIngress.record(.no_mapping, outer.*);
+                WanIngress.record(.no_mapping);
                 return buffer.release(device);
             }
 
@@ -168,7 +168,7 @@ pub fn forwardQuotedError(
                 .ip = quote.get(.src),
                 .port = transport.get(.src_port),
             }) orelse {
-                WanIngress.record(.no_mapping, outer.*);
+                WanIngress.record(.no_mapping);
                 return buffer.release(device);
             };
 
@@ -177,7 +177,7 @@ pub fn forwardQuotedError(
                 .port = if (protocol == .icmp) inside.port else transport.get(.dst_port),
             };
             if (!inside.permitsReply(mapping, quoted_peer)) {
-                WanIngress.record(.peer_filtered, outer.*);
+                WanIngress.record(.peer_filtered);
                 return buffer.release(device);
             }
 

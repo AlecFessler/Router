@@ -436,7 +436,14 @@ pub const Nic = struct {
                 .NOBUFS, .NETDOWN, .MSGSIZE => port.dropped(iface, @tagName(err)),
                 else => self.fail(iface, "transmit", err),
             }
-            if (rc == n) ControlLog.frame(iface, .tx, buffer, "sent") else ControlLog.frame(iface, .tx_failed, buffer, if (err == .SUCCESS) "short_write" else @tagName(err));
+            if (rc != n) {
+                ControlLog.frame(
+                    iface,
+                    .tx_failed,
+                    buffer,
+                    if (err == .SUCCESS) "short_write" else @tagName(err),
+                );
+            }
             return true;
         }
     }

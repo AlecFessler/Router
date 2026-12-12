@@ -43,7 +43,7 @@ lease. The mini-router runs the handoff independently of the SSH session.
 
 While Google Wifi is routing, select
 *ISP’s DNS* in Google Home to use v1's DHCP-advertised address. Check `dns-events.log`
-in the trial directory for blocked names, client addresses, record types and transports.
+in the trial directory for resolver startup and blocklist errors.
 Google-proxied queries carry Google's client address. Filtering applies to names queried
 through this resolver. A client using a separate DNS or encrypted DNS service chooses
 its own policy.

@@ -283,7 +283,7 @@ if [[ $# == 0 ]]; then
     if sudo systemd-run --wait --collect --service-type=exec --unit=router-v1-switch "$dir/$action" --worker; then
         case "$action" in
             deploy) echo "Router started. Watch $dir/router-events.log for the WAN and LAN leases." ;;
-            handoff) echo "Handoff complete. Watch $dir/dns-events.log for blocked queries." ;;
+            handoff) echo "Handoff complete. Watch $dir/dns-events.log for resolver startup and errors." ;;
             restore-bridge) echo "Original bridge verified." ;;
         esac
     else

@@ -301,9 +301,6 @@ fn learn(device: NicApi, iface: IFace, table: *ArpTableModule.ArpTable, ip: IPv4
         table.cacheLocked(ip, mac);
         break :blk pending;
     };
-    ControlLog.event(.arp, iface, "learned ip={f} mac={x} queued_packets={d}", .{
-        ControlLog.ip(ip), &mac, if (batch) |entry| entry.len else @as(usize, 0),
-    });
     const pending = batch orelse return;
     defer arp_waiters_table.release(pending);
 

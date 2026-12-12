@@ -43,7 +43,7 @@ fn run(io: std.Io, sockets: *PacketNic, iface: IFace) !void {
             next_rx_sample = now + 1000;
             sockets.reportRxDrops(iface);
             if (iface == .wan) {
-                WanIngress.flush();
+                WanIngress.report(now);
             } else if (Dns.resolver) |resolver| {
                 resolver.port.reportRxDrops("resolver link");
             }
@@ -53,7 +53,6 @@ fn run(io: std.Io, sockets: *PacketNic, iface: IFace) !void {
             if (Dns.resolver) |resolver| try Dns.receiveFromResolver(resolver, nic);
         }
         if (nic.receive(iface)) |packet| {
-            ControlLog.frame(iface, .rx, packet, "received");
             var views: ViewStack = .{};
             Ethernet.handle(.{ .nic = packet }, nic, iface, &views) catch |err| {
                 nic.release(packet);
