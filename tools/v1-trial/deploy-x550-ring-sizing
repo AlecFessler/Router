@@ -1,0 +1,104 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+
+dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+service=router-v1-trial.service
+old=$dir/router-x550-v1.0.8
+new=$dir/router-x550-v1.0.8-ring-sizing
+args=(0000:01:00.1 0000:01:00.0 2 4 "$dir/config.json" dns-port)
+events=$dir/router-events.log
+
+die() { echo "$*" >&2; exit 1; }
+
+if (( $# == 0 )); then
+    exec sudo systemd-run --wait --collect --service-type=exec --unit=router-x550-ring-sizing-switch \
+        "$dir/deploy-x550-ring-sizing" --worker
+fi
+[[ $# == 1 && $1 == --worker && $EUID == 0 ]] || die "Run deploy-x550-ring-sizing without arguments."
+
+exec 9>/run/lock/router-v1-trial.lock
+flock -n 9 || die "Another router switch is in progress."
+
+cd "$dir"
+sha256sum --quiet -c router-x550-v1.0.8-ring-sizing.sha256
+[[ -x $old && -x $new && -r $dir/config.json ]] || die "A binary or the live config is missing."
+[[ -s dhcp-leases.v1 && ! -L dhcp-leases.v1 ]] &&
+    runuser -u alec -- test -w dhcp-leases.v1 || die "The LAN lease file is missing or inaccessible."
+systemctl is-active --quiet router-dns.service || die "The DNS service is stopped."
+
+probe_status=0
+probe=$(runuser -u alec -- "$new" 2>&1) || probe_status=$?
+[[ $probe_status == 1 && $probe == *'[config.json [dns-interface]]'* ]] ||
+    die "The candidate failed its CPU and DNS argument check: $probe"
+
+holder_pid=$(systemctl show -p MainPID --value router-v1-netns.service)
+old_pid=$(systemctl show -p MainPID --value "$service")
+namespace=/proc/$holder_pid/ns/net
+[[ $old_pid =~ ^[1-9][0-9]*$ && -e $namespace &&
+   $(systemctl show -p NetworkNamespacePath --value "$service") == "$namespace" ]] ||
+    die "The active router or its network namespace changed."
+cmp -s "/proc/$old_pid/cmdline" <(printf '%s\0' "$old" "${args[@]}") &&
+    cmp -s "/proc/$old_pid/exe" "$old" || die "The expected incumbent X550 build is not running."
+grep -q '^[[:space:]]*dns-port:' "/proc/$holder_pid/net/dev" || die "The DNS link is missing."
+
+for address in "${args[@]:0:2}"; do
+    pci=/sys/bus/pci/devices/$address
+    [[ $(readlink "$pci/driver") == */vfio-pci ]] || die "$address has left VFIO."
+    group=$(readlink -f "$pci/iommu_group")
+    node=/dev/vfio/${group##*/}
+    [[ -c $node ]] && runuser -u alec -- test -w "$node" || die "No access to $node."
+done
+
+wait_for_unit_removal() {
+    local attempt
+    for ((attempt=0; attempt<100; attempt++)); do
+        [[ $(systemctl show -p LoadState --value "$service") == not-found ]] && return 0
+        sleep 0.05
+    done
+    return 1
+}
+
+start_router() {
+    systemd-run --collect --service-type=notify --unit="$service" \
+        -p TimeoutStartSec=50s -p TimeoutStopSec=10s -p Restart=no -p LimitMEMLOCK=64M \
+        -p "NetworkNamespacePath=$namespace" -p User=alec -p AmbientCapabilities=CAP_NET_RAW \
+        -p CapabilityBoundingSet=CAP_NET_RAW -p NoNewPrivileges=yes -p "WorkingDirectory=$dir" \
+        "$1" "${args[@]}"
+}
+
+rollback() {
+    local rc=$?
+    (( rc != 0 )) || return 0
+    echo "Ring sizing candidate startup failed. Restoring the previous X550 build." >&2
+    if [[ $(systemctl show -p LoadState --value "$service") != not-found ]]; then
+        systemctl stop "$service" || return
+    fi
+    if wait_for_unit_removal && start_router "$old"; then
+        echo "Restored the previous X550 build." >&2
+    else
+        echo "Could not restore the previous X550 build. Run restore-packet over the management link." >&2
+    fi
+}
+
+log_size=0
+if [[ -f $events ]]; then log_size=$(stat -c %s "$events"); fi
+[[ $(systemctl show -p MainPID --value "$service") == "$old_pid" ]] ||
+    die "The incumbent changed during preflight."
+trap rollback EXIT
+systemctl stop "$service"
+wait_for_unit_removal || die "The incumbent did not stop."
+start_router "$new"
+pid=$(systemctl show -p MainPID --value "$service")
+[[ $pid =~ ^[1-9][0-9]*$ ]] || die "The candidate has no running process."
+for ((attempt=0; attempt<70; attempt++)); do
+    systemctl is-active --quiet "$service" || die "Ring sizing candidate exited during startup."
+    if [[ -f $events ]] &&
+        tail -c "+$((log_size + 1))" "$events" | grep -F ' dhcp iface=wan lease_bound ' >/dev/null; then
+        trap - EXIT
+        echo "Ring sizing candidate is running and acquired its WAN lease."
+        exit 0
+    fi
+    sleep 0.5
+done
+die "Startup did not produce a new WAN lease."

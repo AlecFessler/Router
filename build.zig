@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const version: std.SemanticVersion = .{ .major = 1, .minor = 0, .patch = 6 };
+const version: std.SemanticVersion = .{ .major = 1, .minor = 0, .patch = 8 };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});

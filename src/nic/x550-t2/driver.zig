@@ -16,7 +16,7 @@ const linux = std.os.linux;
 
 const log = std.log.scoped(.x550);
 const lan_rx_descriptors = 256;
-const wan_rx_descriptors = 1024;
+const wan_rx_descriptors = 512;
 const lan_tx_descriptors = 4096;
 const wan_tx_descriptors = 64;
 const frame_bytes = 2048;
@@ -164,14 +164,6 @@ const Port = struct {
         bar.write(.interrupt_mask_clear, std.math.maxInt(u32));
         bar.write(.extended_mask_clear0, std.math.maxInt(u32));
         bar.write(.extended_mask_clear1, std.math.maxInt(u32));
-        // Queue zero RX and TX both use MSI-X vector zero. The vector stays
-        // masked while the worker polls and auto-masks on interrupt delivery.
-        bar.write(.interrupt_vector0, 0x8080);
-        bar.write(.interrupt_throttle0, 0);
-        bar.write(.interrupt_auto_clear, queue_vector_bit);
-        bar.write(.extended_auto_mask0, queue_vector_bit);
-        bar.write(.interrupt_control, (1 << 31) | (1 << 30) | (1 << 5) | (1 << 4));
-
         // VFIO reset both PCI functions before enabling bus mastering.
         try bar.wait(io, .nvm_control, 1 << 9, 1 << 9, 1000); // NVM auto-read done
         try bar.wait(io, .rx_dma_control, 1 << 3, 1 << 3, 100); // DMA initialization done
@@ -329,7 +321,6 @@ pub const Nic = struct {
             }
 
             try self.vfio.devices[i].enableDma();
-            port.irq_event = try self.vfio.devices[i].enableInterrupt();
             configured += 1;
             port.configure(
                 io,
@@ -447,11 +438,11 @@ pub const Nic = struct {
     }
 
     pub const TransmitTotals = struct {
-        frames: u64,
-        bytes: u64,
-        pending: usize,
-        high_water: usize,
-        drops: u64,
+        frames: u64 = 0,
+        bytes: u64 = 0,
+        pending: usize = 0,
+        high_water: usize = 0,
+        drops: u64 = 0,
     };
 
     pub fn transmitTotals(self: *Nic, iface: IFace) TransmitTotals {
