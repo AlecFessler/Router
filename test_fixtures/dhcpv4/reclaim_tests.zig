@@ -46,8 +46,7 @@ test "DHCP reclaim emits three spaced LAN probes and waits before offering the d
 
     var last_dispatch = std.Io.Timestamp.now(io, .boot);
     for (0..4) |i| {
-        // Wait for the actual timer worker; no more input frames arrive.
-        try table.probe_due.wait(io);
+        try table.reclaim_at.withClock(.boot).wait(io);
         const now = std.Io.Timestamp.now(io, .boot);
         const min_ms: i64 = switch (i) {
             0 => 0,
@@ -83,16 +82,12 @@ test "DHCP reclaim emits three spaced LAN probes and waits before offering the d
 }
 
 test "LAN ARP claims and competing probes cancel queued DHCP reclaim work" {
-    // Deliver each timeout immediately so the conflict can be injected at a specific step.
-    var vtable = io.vtable.*;
-    vtable.sleep = std.Io.noSleep;
-    const fast_io: std.Io = .{ .vtable = &vtable, .userdata = io.userdata };
     for ([_]f.P.ArpOpts{
         .{ .sender_mac = next_mac, .sender_ip = f.client, .target_ip = f.peer },
         .{ .opcode = 2, .sender_mac = next_mac, .sender_ip = f.client, .target_ip = zero_ip },
         .{ .sender_mac = next_mac, .sender_ip = zero_ip, .target_ip = f.client },
     }, [_]usize{ 0, 1, 3 }) |conflict, probes_sent| {
-        var h = try f.H.init(alloc, fast_io, .{ .dhcp_pool = &.{f.client}, .wan_lease = f.activeLease() });
+        var h = try f.H.init(alloc, io, .{ .dhcp_pool = &.{f.client}, .wan_lease = f.activeLease() });
         defer h.deinit();
         try startReclaim(&h);
         try f.arpFrame(&h, .wan, tags[0], conflict);
@@ -103,10 +98,9 @@ test "LAN ARP claims and competing probes cancel queued DHCP reclaim work" {
 
         // Inject the conflict before the first probe, between probes, or after the last.
         for (0..probes_sent) |_| {
-            try table.probe_due.wait(io);
+            table.reclaim_at = .zero;
             try table.tickReclaim(h.nic.api());
         }
-        try table.probe_due.wait(io);
         try f.arpFrame(&h, .lan, .{ .vid = 37, .pcp = 3 }, conflict);
         try expect(table.reclaim == null);
         try table.tickReclaim(h.nic.api());

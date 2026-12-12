@@ -5,7 +5,9 @@
 //! Follow DHCPv4 and ARP events from its working directory with `tail -F router-events.log`.
 const std = @import("std");
 const Router = @import("router");
+const Arp = Router.Protocols.Arp;
 const ControlLog = Router.Debug.ControlLog;
+const DHCPv4 = Router.Protocols.DHCPv4;
 const Ethernet = Router.Protocols.Ethernet;
 const IFace = Router.Nic.Api.IFace;
 const PacketNic = Router.Nic.LinuxPacket.Nic;
@@ -13,10 +15,9 @@ const frame_count = Router.Nic.LinuxPacket.frame_count;
 const loadConfig = Router.Config.load;
 const Runtime = Router.Runtime;
 const State = Router.State;
+const TimerQueue = Router.TimerQueue;
 const ViewStack = Router.Protocols.ViewStack;
 const WanIngress = Router.Debug.WanIngress;
-const tickLan = Router.Protocols.DHCPv4.tickLan;
-const tickWan = Router.Protocols.DHCPv4.tickWan;
 
 var stopping = std.atomic.Value(bool).init(false);
 pub const std_options: std.Options = .{ .logFn = ControlLog.logFn };
@@ -30,8 +31,6 @@ fn run(io: std.Io, sockets: *PacketNic, iface: IFace) void {
     WanIngress.enabled = iface == .wan;
     defer if (iface == .wan) WanIngress.flush();
 
-    const tick_ms = 50;
-    var next_tick: i64 = 0;
     var next_rx_sample: i64 = 0;
     var errors: usize = 0;
 
@@ -41,19 +40,6 @@ fn run(io: std.Io, sockets: *PacketNic, iface: IFace) void {
             next_rx_sample = now + 1000;
             sockets.reportRxDrops(iface);
             if (iface == .wan) WanIngress.flush();
-        }
-
-        if (now >= next_tick) {
-            next_tick = now + tick_ms;
-            switch (iface) {
-                .wan => {
-                    State.arp_waiters_table.expire(nic);
-                    tickWan(io, nic) catch |err| std.log.scoped(.dhcp).warn("iface=wan tick_error={t}", .{err});
-                },
-                .lan => tickLan(nic) catch |err| {
-                    std.log.scoped(.dhcp).warn("iface=lan tick_error={t}", .{err});
-                },
-            }
         }
 
         if (nic.receive(iface)) |packet| {
@@ -66,7 +52,7 @@ fn run(io: std.Io, sockets: *PacketNic, iface: IFace) void {
                     std.log.warn("{t} handler errors {d}, latest {t}", .{ iface, errors, err });
             };
         } else {
-            sockets.wait(iface, @intCast(next_tick - now));
+            sockets.wait(iface, @intCast(@min(50, next_rx_sample - now)));
         }
     }
 }
@@ -83,9 +69,10 @@ pub fn main(init: std.process.Init) !void {
         return error.InvalidArguments;
     }
 
-    const cfg = try loadConfig(init.gpa, init.io, config_path, .{
+    var cfg = try loadConfig(init.gpa, init.io, config_path, .{
         .shared_nic_buffer_count = frame_count,
     });
+    cfg.timer_buffer_count = 1;
     try cfg.validate();
     var sockets = try PacketNic.init(
         init.gpa,
@@ -116,6 +103,16 @@ pub fn main(init: std.process.Init) !void {
     const signal: std.posix.Sigaction = .{ .handler = .{ .handler = stop }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(.INT, &signal, null);
     std.posix.sigaction(.TERM, &signal, null);
+
+    var timers: TimerQueue = .{ .io = init.io };
+    Arp.startTimers(&timers, nic);
+    defer Arp.stopTimers();
+    DHCPv4.startTimers(&timers, nic);
+    const timer_worker = try std.Thread.spawn(.{}, TimerQueue.run, .{&timers});
+    defer {
+        timers.stop();
+        timer_worker.join();
+    }
 
     const worker = try std.Thread.spawn(.{}, run, .{ init.io, &sockets, IFace.wan });
     std.log.info("LAN {s} at 192.168.86.1/24, WAN {s} using DHCP, events in " ++ ControlLog.filename, .{ lan.?, wan.? });

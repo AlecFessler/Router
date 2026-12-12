@@ -19,6 +19,7 @@ const ArpWaitersTable = Router.Tables.ArpWaitersTable.ArpWaitersTable;
 const Cli = Router.Debug.Cli;
 const ControlLog = Router.Debug.ControlLog;
 const CsvParser = ArpFixtures.CsvParser;
+const DHCPv4 = Router.Protocols.DHCPv4;
 const Ethernet = Router.Protocols.Ethernet;
 const EthernetFrameView = Router.Protocols.Ethernet.EthernetFrameView;
 const IFace = Router.Nic.Api.IFace;
@@ -27,6 +28,7 @@ const Mac = Router.Protocols.Ethernet.Mac;
 const NicApi = Router.Nic.Api.Api;
 const PacketBuffer = Router.PacketBuffer;
 const PcapParser = Router.TestFixtures.PcapParser;
+const TimerQueue = Router.TimerQueue;
 const View = Router.Meta.View.View;
 const ViewStack = Router.Protocols.ViewStack;
 
@@ -36,6 +38,73 @@ const lan_ip = &Router.State.lan_ip;
 const lan_subnet_mask = &Router.State.lan_subnet_mask;
 const wan_arp_table = &Router.State.wan_arp_table;
 const wan_lease = &Router.State.wan_lease;
+
+const ScheduledWork = struct {
+    queue: *TimerQueue,
+    device: NicApi,
+    table: *ArpWaitersTable,
+    timer: TimerQueue.Timer,
+
+    fn schedule(self: *ScheduledWork) void {
+        self.table.mutex.lockUncancelable(self.table.io);
+        defer self.table.mutex.unlock(self.table.io);
+
+        self.queue.schedule(&self.timer, self.table.nextDeadlineLocked());
+    }
+
+    fn run(context: *anyopaque) void {
+        const self: *ScheduledWork = @ptrCast(@alignCast(context));
+        self.table.expire(self.device);
+
+        while (self.table.takeRetry()) |retry| {
+            const key = retry.key;
+            const sender = switch (key.iface) {
+                .lan => lan_ip.*,
+                .wan => if (Router.State.wanLease()) |lease| lease.ip else continue,
+            };
+
+            const frame = requestFrame(self.device, key.iface, sender, key.ip, &.{}) catch |err| {
+                ControlLog.event(.arp, key.iface, "retry_error ip={f} error={t}", .{ ControlLog.ip(key.ip), err });
+                continue;
+            };
+
+            self.table.mutex.lockUncancelable(self.table.io);
+            const current = self.table.retryIsCurrentLocked(retry);
+            if (current) self.device.transmit(frame);
+            self.table.mutex.unlock(self.table.io);
+
+            if (current) {
+                ControlLog.event(.arp, key.iface, "wait_retry ip={f}", .{ControlLog.ip(key.ip)});
+            } else {
+                self.device.release(frame);
+            }
+        }
+
+        self.schedule();
+    }
+};
+
+var scheduled_work: ?ScheduledWork = null;
+
+pub fn startTimers(queue: *TimerQueue, device: NicApi) void {
+    std.debug.assert(scheduled_work == null);
+    arp_waiters_table.timeout = .fromSeconds(1);
+    arp_waiters_table.retry_interval = .fromMilliseconds(333);
+
+    scheduled_work = .{
+        .queue = queue,
+        .device = device,
+        .table = arp_waiters_table,
+        .timer = undefined,
+    };
+    const work = &scheduled_work.?;
+    work.timer = .{ .callback = ScheduledWork.run, .context = work };
+}
+
+/// Call after the timer thread and both packet workers have stopped.
+pub fn stopTimers() void {
+    scheduled_work = null;
+}
 
 pub const OpCode = enum(u16) {
     request = 1,
@@ -93,6 +162,9 @@ pub fn handle(
     const ethernet_view = views.getView(.ethernet);
     var view = try parse(ethernet_view.get(.payload));
     Cli.enter(.arp, view);
+
+    DHCPv4.lockWork(iface);
+    defer DHCPv4.unlockWork(iface);
 
     const table = switch (iface) {
         .lan => lan_arp_table,
@@ -219,6 +291,7 @@ fn learn(device: NicApi, iface: IFace, table: *ArpTableModule.ArpTable, ip: IPv4
         if (needs_reply and !confirming_reply) return;
         var pending = arp_waiters_table.take(.{ .iface = iface, .ip = ip });
         if (pending) |entry| {
+            if (scheduled_work) |*work| work.schedule();
             if (entry.deadline.untilNow(table.io, .boot).toNanoseconds() >= 0) {
                 expired = pending;
                 pending = null;
@@ -256,7 +329,7 @@ pub fn queueForArpResolution(
     const tx_buffer = try requestFrame(device, key.iface, sender_ip, key.ip, &.{});
     errdefer device.release(tx_buffer);
     const table = if (key.iface == .lan) lan_arp_table else wan_arp_table;
-    arp_waiters_table.expire(device);
+    if (scheduled_work == null) arp_waiters_table.expire(device);
     var expired: ?ArpWaitersTable.Entry = null;
     defer if (expired) |entry| {
         ControlLog.event(.arp, key.iface, "wait_expired ip={f} packets={d}", .{ ControlLog.ip(key.ip), entry.len });
@@ -279,6 +352,7 @@ pub fn queueForArpResolution(
     ControlLog.event(.arp, key.iface, "wait_{s} ip={f}", .{ if (should_send_request) "started" else "joined", ControlLog.ip(key.ip) });
     if (!should_send_request) return device.release(tx_buffer);
     device.transmit(tx_buffer);
+    if (scheduled_work) |*work| work.schedule();
 }
 
 pub fn requestFrame(device: NicApi, iface: IFace, sender_ip: IPv4, target_ip: IPv4, tags: []u8) ![]u8 {
@@ -842,4 +916,58 @@ test "ARP queue rechecks a binding learned after the forwarding cache miss" {
     try std.testing.expectEqual(1, nic.forwarded_count);
     try std.testing.expectEqual(mac, packet[0..6].*);
     try std.testing.expectEqual(0, arp_waiters_table.table.count());
+}
+
+test "ARP timer retries the original queue twice and stops after resolution or expiry" {
+    const Harness = Router.TestFixtures.Synthetic;
+    const Clock = struct {
+        var timestamp: std.Io.Timestamp = .zero;
+
+        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return timestamp;
+        }
+    };
+    const alloc = std.testing.allocator;
+    const testing_io = std.testing.io;
+    var vtable = testing_io.vtable.*;
+    vtable.now = Clock.now;
+    const io: std.Io = .{ .vtable = &vtable, .userdata = testing_io.userdata };
+
+    Clock.timestamp = .fromNanoseconds(50 * std.time.ns_per_s);
+    var h = try Harness.Harness.init(alloc, io, .{});
+    defer h.deinit();
+    const table = arp_waiters_table;
+    const device = h.nic.api();
+    var timers: TimerQueue = .{ .io = io };
+    startTimers(&timers, device);
+    defer {
+        timers.stop();
+        stopTimers();
+    }
+
+    const key: ArpWaitersTable.Key = .{ .iface = .lan, .ip = .{ 192, 168, 86, 42 } };
+    try queueForArpResolution(device.nextTxBuffer(.lan), device, key);
+    try std.testing.expectEqual(1, h.txCount());
+    const generation = table.table.get(key).?.generation;
+
+    for ([_]i64{ 332, 333, 666, 999, 1000 }, [_]usize{ 1, 2, 3, 3, 3 }) |ms, count| {
+        Clock.timestamp = .fromNanoseconds(50 * std.time.ns_per_s + @as(i96, ms) * std.time.ns_per_ms);
+        ScheduledWork.run(&scheduled_work.?);
+        try std.testing.expectEqual(count, h.txCount());
+        if (ms < 1000) {
+            const entry = table.table.get(key).?;
+            try std.testing.expectEqual(generation, entry.generation);
+            try std.testing.expectEqual(1, entry.len);
+        }
+    }
+    try std.testing.expectEqual(null, table.take(key));
+
+    try queueForArpResolution(device.nextTxBuffer(.lan), device, key);
+    const resolved = table.take(key).?;
+    try std.testing.expect(resolved.generation != generation);
+    device.release(resolved.buffers[0]);
+    table.release(resolved);
+    Clock.timestamp = Clock.timestamp.addDuration(.fromSeconds(1));
+    ScheduledWork.run(&scheduled_work.?);
+    try std.testing.expectEqual(4, h.txCount());
 }

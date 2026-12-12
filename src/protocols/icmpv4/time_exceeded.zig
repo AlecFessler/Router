@@ -22,7 +22,6 @@ const classifyDestination = Router.Protocols.IPv4.classifyDestination;
 const forwardQuotedError = Router.Protocols.ICMPv4.forwardQuotedError;
 
 const lan_ip = &Router.State.lan_ip;
-const wan_lease = &Router.State.wan_lease;
 
 const MAX_QUOTE_LEN = 576 - 20 - 8;
 
@@ -90,7 +89,7 @@ pub fn sendTtlExceeded(
 
     const reply_ip = switch (iface) {
         .lan => lan_ip.*,
-        .wan => (wan_lease.* orelse return buffer.release(device)).ip,
+        .wan => (Router.State.wanLease() orelse return buffer.release(device)).ip,
     };
     const quote_len = @min(ip.get(.total_length), MAX_QUOTE_LEN);
     const quote = ethernet.get(.payload)[0..quote_len];

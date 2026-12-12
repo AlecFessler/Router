@@ -2,18 +2,19 @@
 //! The two CPU arguments identify separate physical cores for LAN and WAN.
 const std = @import("std");
 const Router = @import("router");
+const Arp = Router.Protocols.Arp;
 const ControlLog = Router.Debug.ControlLog;
+const DHCPv4 = Router.Protocols.DHCPv4;
 const Ethernet = Router.Protocols.Ethernet;
 const IFace = Router.Nic.Api.IFace;
 const Runtime = Router.Runtime;
 const State = Router.State;
+const TimerQueue = Router.TimerQueue;
 const ViewStack = Router.Protocols.ViewStack;
 const WanIngress = Router.Debug.WanIngress;
 const X550 = Router.Nic.X550.Driver;
 
 const loadConfig = Router.Config.load;
-const tickLan = Router.Protocols.DHCPv4.tickLan;
-const tickWan = Router.Protocols.DHCPv4.tickWan;
 
 const linux = std.os.linux;
 
@@ -36,9 +37,9 @@ fn run(io: std.Io, driver: *X550.Nic, iface: IFace) void {
     WanIngress.enabled = iface == .wan;
     defer if (iface == .wan) WanIngress.flush();
 
-    const tick_ms = 50;
-    var next_tick: i64 = 0;
     var next_rx_sample: i64 = 0;
+    var tx_high_water: usize = 0;
+    var tx_drops: u64 = 0;
     var errors: usize = 0;
     var last_activity_us: i64 = 0;
 
@@ -66,20 +67,15 @@ fn run(io: std.Io, driver: *X550.Nic, iface: IFace) void {
                 );
                 previous_fragments = fragments;
             }
-            if (iface == .wan) WanIngress.flush();
-        }
-
-        if (now >= next_tick) {
-            next_tick = now + tick_ms;
-            switch (iface) {
-                .wan => {
-                    State.arp_waiters_table.expire(nic);
-                    tickWan(io, nic) catch |err| std.log.scoped(.dhcp).warn("iface=wan tick_error={t}", .{err});
-                },
-                .lan => tickLan(nic) catch |err| {
-                    std.log.scoped(.dhcp).warn("iface=lan tick_error={t}", .{err});
-                },
+            const tx = driver.transmitTotals(iface);
+            if (tx.high_water != tx_high_water or tx.drops != tx_drops) {
+                std.log.scoped(.x550).info("iface={t} tx_high_water={d} tx_drops={d}", .{
+                    iface, tx.high_water, tx.drops,
+                });
+                tx_high_water = tx.high_water;
+                tx_drops = tx.drops;
             }
+            if (iface == .wan) WanIngress.flush();
         }
 
         if (nic.receive(iface)) |packet| {
@@ -95,7 +91,7 @@ fn run(io: std.Io, driver: *X550.Nic, iface: IFace) void {
         } else if (now_us - last_activity_us < X550.idle_spin_us) {
             std.atomic.spinLoopHint();
         } else {
-            const timeout: i32 = @intCast(@min(next_tick, next_rx_sample) - now);
+            const timeout: i32 = @intCast(@min(50, next_rx_sample - now));
             _ = driver.wait(iface, timeout, -1) catch |err| {
                 std.log.err("{t} interrupt wait: {t}", .{ iface, err });
                 worker_failed.store(true, .release);
@@ -173,14 +169,13 @@ pub fn main(init: std.process.Init) !void {
     });
     if (cfg.shared_nic_buffer_count == null or cfg.shared_nic_buffer_count.? > X550.max_usable_frames)
         return error.InvalidX550BufferBudget;
+    cfg.timer_buffer_count = 1;
     try cfg.validate();
     cfg.shared_nic_buffer_count = try cfg.requiredSharedNicBuffers();
 
     const signal: std.posix.Sigaction = .{ .handler = .{ .handler = stop }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(.INT, &signal, null);
     std.posix.sigaction(.TERM, &signal, null);
-    try linux.sched_setaffinity(0, &lan_mask);
-    defer linux.sched_setaffinity(0, &allowed) catch {};
 
     const driver = try X550.Nic.init(
         init.gpa,
@@ -204,6 +199,19 @@ pub fn main(init: std.process.Init) !void {
         lan.?, lan_cpu, wan.?, wan_cpu,
     });
     defer std.log.scoped(.cutover).info("stop", .{});
+
+    var timers: TimerQueue = .{ .io = init.io };
+    Arp.startTimers(&timers, nic);
+    defer Arp.stopTimers();
+    DHCPv4.startTimers(&timers, nic);
+    const timer_worker = try std.Thread.spawn(.{}, TimerQueue.run, .{&timers});
+    defer {
+        timers.stop();
+        timer_worker.join();
+    }
+
+    try linux.sched_setaffinity(0, &lan_mask);
+    defer linux.sched_setaffinity(0, &allowed) catch {};
 
     var ready: std.Io.Event = .unset;
     const worker = try std.Thread.spawn(.{}, runWan, .{ init.io, driver, wan_mask, &ready });

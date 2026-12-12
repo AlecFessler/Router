@@ -87,8 +87,7 @@ pub const DhcpTable = struct {
 
     alloc: std.mem.Allocator,
     reclaim: ?usize = null,
-    probe_timer: std.Io.Group = .init,
-    probe_due: std.Io.Event = .unset,
+    reclaim_at: std.Io.Timestamp = .zero,
     io: std.Io,
     table: Table,
     lease_store: ?LeaseStore = null,
@@ -209,7 +208,6 @@ pub const DhcpTable = struct {
     }
 
     pub fn deinit(self: *DhcpTable, alloc: std.mem.Allocator) void {
-        self.probe_timer.cancel(self.io);
         for (0..self.table.len) |index| self.freePending(index);
         self.table.deinit(alloc);
     }
@@ -395,7 +393,7 @@ pub const DhcpTable = struct {
             }
             if (requested orelse unused orelse available orelse oldest_offer) |index|
                 break :pick index;
-            try self.startReclaim();
+            self.startReclaim();
             return .unavailable;
         };
 
@@ -605,25 +603,25 @@ pub const DhcpTable = struct {
         return .fromMilliseconds(source.interface().intRangeAtMost(u32, min_ms, min_ms + 1000));
     }
 
-    fn armProbeTimer(self: *DhcpTable, delay: std.Io.Duration) !void {
-        self.probe_due.reset();
-        const deadline = std.Io.Timestamp.now(self.io, .boot).addDuration(delay).withClock(.boot);
-        try self.probe_timer.concurrent(self.io, signalAt, .{ self.io, deadline, &self.probe_due });
+    pub fn nextWork(self: *DhcpTable) ?std.Io.Timestamp {
+        var next: ?std.Io.Timestamp = if (self.reclaim != null) self.reclaim_at else null;
+        if (self.pending_probes == 0) return next;
+        for (self.table.items(.probe)) |pending| {
+            const probe = pending orelse continue;
+            const at: std.Io.Timestamp = if (probe.sent_at) |sent| sent.addDuration(.fromSeconds(1)) else .zero;
+            if (next == null or at.nanoseconds < next.?.nanoseconds) next = at;
+        }
+        return next;
     }
 
-    fn signalAt(io: std.Io, deadline: std.Io.Clock.Timestamp, due: *std.Io.Event) std.Io.Cancelable!void {
-        try deadline.wait(io);
-        due.set(io);
-    }
-
-    fn startReclaim(self: *DhcpTable) !void {
+    fn startReclaim(self: *DhcpTable) void {
         if (self.reclaim != null) return;
         for (self.table.items(.quarantine), 0..) |*quarantine, index| {
             const excluded = if (quarantine.*) |*entry| entry else continue;
             if (excluded.vlan_tags == null or
                 !self.isExpired(self.table.items(.deadline)[index]))
                 continue;
-            try self.armProbeTimer(self.probeDelay(0));
+            self.reclaim_at = std.Io.Timestamp.now(self.io, .boot).addDuration(self.probeDelay(0));
             excluded.probes_sent = 0;
             self.reclaim = index;
             ControlLog.event(.dhcp, .lan, "reclaim_started ip={f}", .{
@@ -635,7 +633,7 @@ pub const DhcpTable = struct {
 
     pub fn tickReclaim(self: *DhcpTable, device: NicApi) !void {
         const index = self.reclaim orelse return;
-        if (!self.probe_due.isSet()) return;
+        if (self.reclaim_at.nanoseconds > std.Io.Timestamp.now(self.io, .boot).nanoseconds) return;
         const ip = self.table.items(.ip)[index];
         const quarantine = &self.table.items(.quarantine)[index].?;
         errdefer self.reclaim = null;
@@ -658,7 +656,7 @@ pub const DhcpTable = struct {
             .fromSeconds(2)
         else
             self.probeDelay(1000);
-        try self.armProbeTimer(delay);
+        self.reclaim_at = std.Io.Timestamp.now(self.io, .boot).addDuration(delay);
     }
 
     pub fn observeConflict(self: *DhcpTable, ip: IPv4, mac: Mac, vlan_tags: []const u8) void {
@@ -686,7 +684,6 @@ pub const DhcpTable = struct {
                 err,
             });
         self.table.set(index, entry);
-        self.probe_timer.cancel(self.io);
         self.reclaim = null;
         std.log.scoped(.dhcp).warn("iface=lan arp_conflict ip={f} mac={x} quarantine_s={d}", .{
             ControlLog.ip(ip), &mac, quarantine.quarantine_seconds,

@@ -9,6 +9,7 @@ pub const Runtime = @import("runtime.zig");
 pub const State = @import("state.zig");
 pub const Tables = @import("tables/tables.zig");
 pub const TestFixtures = @import("test_fixtures");
+pub const TimerQueue = @import("timer_queue.zig").TimerQueue;
 
 test {
     _ = Allocators.Buddy;
@@ -35,4 +36,5 @@ test {
     _ = Tables.IPv4FragmentTable;
     _ = Tables.NatTable;
     _ = Runtime;
+    _ = TimerQueue;
 }

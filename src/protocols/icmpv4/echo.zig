@@ -21,7 +21,6 @@ const classifyDestination = Router.Protocols.IPv4.classifyDestination;
 const forwardNat = Router.Protocols.IPv4.forwardNat;
 
 const lan_ip = &Router.State.lan_ip;
-const wan_lease = &Router.State.wan_lease;
 
 const NAT_TIMEOUT = std.Io.Duration.fromSeconds(60);
 const REPLY_TTL: u8 = 64;
@@ -65,7 +64,7 @@ pub fn handle(
     const message_type = icmpv4_view.get(.message_type);
     const my_ip = switch (iface) {
         .lan => lan_ip.*,
-        .wan => (wan_lease.* orelse return buffer.release(device)).ip,
+        .wan => (Router.State.wanLease() orelse return buffer.release(device)).ip,
     };
     const addressed_to_me = ip_view.fieldCmp(.dst, .{ .eq = my_ip });
 

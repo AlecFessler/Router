@@ -11,6 +11,7 @@ pub const Config = struct {
     shared_nic_buffer_count: ?usize = null,
     tx_queue_capacity: usize = 1024,
     hardware_tx_buffer_count: ?usize = null,
+    timer_buffer_count: usize = 0,
 
     fragment_capacity: u32 = 127,
     arp_waiters_capacity: usize = 127,
@@ -36,7 +37,8 @@ pub const Config = struct {
         const per_worker = try std.math.add(usize, try self.fragmentBuffers(), transient_buffers);
         const workers = try std.math.mul(usize, 2, per_worker);
         const held = try std.math.add(usize, workers, ArpWaitersTable.buffer_capacity);
-        return std.math.add(usize, tx, held);
+        const needed = try std.math.add(usize, tx, held);
+        return std.math.add(usize, needed, self.timer_buffer_count);
     }
 
     pub fn validate(self: Config) !void {
@@ -102,6 +104,7 @@ pub fn load(
             null,
         .tx_queue_capacity = parsed.value.tx_queue_capacity orelse base.tx_queue_capacity,
         .hardware_tx_buffer_count = base.hardware_tx_buffer_count,
+        .timer_buffer_count = base.timer_buffer_count,
         .fragment_capacity = parsed.value.fragment_capacity orelse base.fragment_capacity,
         .arp_waiters_capacity = parsed.value.arp_waiters_capacity orelse base.arp_waiters_capacity,
         .arp_capacity = parsed.value.arp_capacity orelse base.arp_capacity,

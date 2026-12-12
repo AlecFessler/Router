@@ -18,6 +18,7 @@ const Mac = Router.Protocols.Ethernet.Mac;
 const NicApi = Router.Nic.Api.Api;
 const PacketBuffer = Router.PacketBuffer;
 const PcapParser = Router.TestFixtures.PcapParser;
+const TimerQueue = Router.TimerQueue;
 const UdpPacketView = Router.Protocols.Udp.UdpPacketView;
 const UdpProtocol = Router.Protocols.Udp;
 const View = Router.Meta.View.View;
@@ -410,6 +411,80 @@ fn ignore(buffer: PacketBuffer, device: NicApi, iface: IFace, xid: u32, reason: 
     buffer.release(device);
 }
 
+const ScheduledWork = struct {
+    iface: IFace,
+    queue: *TimerQueue,
+    device: NicApi,
+    timer: TimerQueue.Timer,
+
+    fn run(context: *anyopaque) void {
+        const self: *ScheduledWork = @ptrCast(@alignCast(context));
+        const mutex = &work_mutex[@intFromEnum(self.iface)];
+        mutex.lockUncancelable(self.queue.io);
+        defer mutex.unlock(self.queue.io);
+
+        const result = switch (self.iface) {
+            .lan => tickLan(self.device),
+            .wan => tickWan(self.queue.io, self.device),
+        };
+        result catch |err| {
+            std.log.scoped(.dhcp).warn("iface={t} timer_error={t}", .{ self.iface, err });
+            const retry_at = std.Io.Timestamp.now(self.queue.io, .boot).addDuration(.fromMilliseconds(50));
+            self.schedule(retry_at);
+            return;
+        };
+        self.schedule(.zero);
+    }
+
+    fn schedule(self: *ScheduledWork, earliest: std.Io.Timestamp) void {
+        const next = switch (self.iface) {
+            .lan => dhcp_table.nextWork(),
+            .wan => blk: {
+                const transaction = wan_transaction.*;
+                const lease = wan_lease.* orelse
+                    break :blk (if (transaction) |active| active.next_send else std.Io.Timestamp.zero);
+                const at = if (transaction) |active| active.next_send else lease.renewal_deadline;
+                break :blk if (at.nanoseconds < lease.expiration_deadline.nanoseconds) at else lease.expiration_deadline;
+            },
+        };
+        self.queue.schedule(&self.timer, if (next) |at|
+            .fromNanoseconds(@max(at.nanoseconds, earliest.nanoseconds))
+        else
+            null);
+    }
+};
+
+var work: ?[2]ScheduledWork = null;
+var work_mutex: [2]std.Io.Mutex = @splat(.init);
+
+pub fn startTimers(queue: *TimerQueue, device: NicApi) void {
+    work = .{
+        .{ .iface = .lan, .queue = queue, .device = device, .timer = undefined },
+        .{ .iface = .wan, .queue = queue, .device = device, .timer = undefined },
+    };
+    for (&work.?) |*item| {
+        item.timer = .{ .callback = ScheduledWork.run, .context = item };
+        item.schedule(.zero);
+    }
+}
+
+/// Acquire the protocol lock only for entry points that share DHCP state
+/// with the timer worker. Replay and simulation drive the ticks explicitly.
+pub fn lockWork(iface: IFace) void {
+    if (work) |*items| {
+        const index = @intFromEnum(iface);
+        work_mutex[index].lockUncancelable(items[index].queue.io);
+    }
+}
+
+pub fn unlockWork(iface: IFace) void {
+    if (work) |*items| {
+        const index = @intFromEnum(iface);
+        items[index].schedule(.zero);
+        work_mutex[index].unlock(items[index].queue.io);
+    }
+}
+
 pub fn handle(
     buffer: PacketBuffer,
     device: NicApi,
@@ -424,6 +499,9 @@ pub fn handle(
     const mac = view.get(.client_hw_addr)[0..6].*;
     const sender_mac = views.getView(.ethernet).get(.src_mac);
     const xid = view.get(.xid);
+
+    lockWork(iface);
+    defer unlockWork(iface);
 
     switch (iface) {
         .lan => {

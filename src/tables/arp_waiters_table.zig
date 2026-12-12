@@ -17,8 +17,16 @@ pub const ArpWaitersTable = struct {
         ip: IPv4,
     };
 
+    pub const Retry = struct {
+        key: Key,
+        generation: u64,
+    };
+
     pub const Entry = struct {
         deadline: std.Io.Timestamp,
+        generation: u64 = 0,
+        retry_at: ?std.Io.Timestamp = null,
+        retries_left: u2 = 2,
         buffers: [][]u8,
         len: usize = 1,
 
@@ -39,6 +47,8 @@ pub const ArpWaitersTable = struct {
     timeout: std.Io.Duration,
     capacity: usize,
     mutex: std.Io.Mutex = .init,
+    generation: u64 = 0,
+    retry_interval: ?std.Io.Duration = null,
     table: std.AutoArrayHashMapUnmanaged(Key, Entry) = .empty,
 
     pub fn init(
@@ -64,6 +74,43 @@ pub const ArpWaitersTable = struct {
         std.debug.assert(self.table.count() == 0);
         self.table.deinit(alloc);
         self.buddy.deinit(alloc);
+    }
+
+    pub fn nextDeadlineLocked(self: *const ArpWaitersTable) ?std.Io.Timestamp {
+        var next: ?std.Io.Timestamp = null;
+        for (self.table.values()) |entry| {
+            const at = entry.retry_at orelse entry.deadline;
+            if (next == null or at.nanoseconds < next.?.nanoseconds) next = at;
+        }
+        return next;
+    }
+
+    pub fn takeRetry(self: *ArpWaitersTable) ?Retry {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const interval = self.retry_interval orelse return null;
+        const now = std.Io.Timestamp.now(self.io, .boot);
+        for (self.table.keys(), self.table.values()) |key, *entry| {
+            const at = entry.retry_at orelse continue;
+            if (at.nanoseconds > now.nanoseconds or now.nanoseconds >= entry.deadline.nanoseconds) continue;
+
+            entry.retries_left -= 1;
+            const next = now.addDuration(interval);
+            entry.retry_at = if (entry.retries_left != 0 and next.nanoseconds < entry.deadline.nanoseconds)
+                next
+            else
+                null;
+
+            return .{ .key = key, .generation = entry.generation };
+        }
+        return null;
+    }
+
+    pub fn retryIsCurrentLocked(self: *const ArpWaitersTable, retry: Retry) bool {
+        const entry = self.table.getPtr(retry.key) orelse return false;
+        const now = std.Io.Timestamp.now(self.io, .boot);
+        return entry.generation == retry.generation and now.nanoseconds < entry.deadline.nanoseconds;
     }
 
     pub fn expire(self: *ArpWaitersTable, device: NicApi) void {
@@ -133,8 +180,11 @@ pub const ArpWaitersTable = struct {
 
         const buffers = self.buddy.alloc(1) orelse return error.ArpWaitersFull;
         buffers[0] = buffer;
+        self.generation +%= 1;
         self.table.putAssumeCapacityNoClobber(key, .{
             .deadline = now.addDuration(self.timeout),
+            .generation = self.generation,
+            .retry_at = if (self.retry_interval) |interval| now.addDuration(interval) else null,
             .buffers = buffers,
         });
         return true;

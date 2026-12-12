@@ -320,7 +320,7 @@ pub fn reclaimTimes(declined: u64) struct { start: u64, first: u64, second: u64,
 pub fn reclaim(peer: *Sim.Peer, alloc: std.mem.Allocator, step: Lifecycle, ip: IPv4, mac: Mac) !void {
     const table = &State.dhcp_table;
     try peer.beginObservation();
-    try Clock.tickReclaim(peer.network.io, peer.network.mock.api());
+    try Router.State.dhcp_table.tickReclaim(peer.network.mock.api());
     switch (step) {
         .first_probe, .second_probe, .third_probe => {
             try peer.count(1);
