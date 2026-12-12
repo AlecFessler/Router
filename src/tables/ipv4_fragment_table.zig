@@ -54,6 +54,18 @@ pub const IPv4FragmentTable = struct {
         } = .{ .waiting = .{} },
     };
 
+    pub const Stats = struct {
+        entries_high_water: usize = 0,
+        queued_high_water: usize = 0,
+        batch_high_water: usize = 0,
+        expired_packets: u64 = 0,
+        evicted_entries: u64 = 0,
+        evicted_packets: u64 = 0,
+        batch_full_drops: u64 = 0,
+    };
+
+    stats: Stats = .{},
+    queued: usize = 0,
     io: std.Io,
     capacity: u32,
     timeout: std.Io.Duration,
@@ -101,10 +113,16 @@ pub const IPv4FragmentTable = struct {
         switch (entry.state) {
             .resolved => |translation| return .{ .resolved = translation },
             .waiting => |*batch| {
-                if (batch.len == MAX_PENDING_FRAGMENTS) return error.FragmentBatchFull;
+                if (batch.len == MAX_PENDING_FRAGMENTS) {
+                    self.stats.batch_full_drops += 1;
+                    return error.FragmentBatchFull;
+                }
 
                 batch.buffers[batch.len] = buffer;
                 batch.len += 1;
+                self.queued += 1;
+                self.stats.queued_high_water = @max(self.stats.queued_high_water, self.queued);
+                self.stats.batch_high_water = @max(self.stats.batch_high_water, batch.len);
                 return .queued;
             },
         }
@@ -124,6 +142,7 @@ pub const IPv4FragmentTable = struct {
 
         if (entry.state == .resolved and entry.state.resolved.identification != translation.identification)
             self.used_identifications.unset(entry.state.resolved.identification);
+        self.queued -= batch.len;
         entry.state = .{ .resolved = translation };
         self.used_identifications.set(translation.identification);
         return batch;
@@ -157,7 +176,10 @@ pub const IPv4FragmentTable = struct {
     pub fn removeEntry(self: *IPv4FragmentTable, key: Key, device: NicApi) void {
         const entry = self.table.get(key) orelse return;
         switch (entry.state) {
-            .waiting => |batch| batch.release(device),
+            .waiting => |batch| {
+                self.queued -= batch.len;
+                batch.release(device);
+            },
             .resolved => |translation| self.used_identifications.unset(translation.identification),
         }
         _ = self.table.remove(key);
@@ -171,7 +193,11 @@ pub const IPv4FragmentTable = struct {
             if (entry.deadline.durationTo(now).toNanoseconds() < 0) continue;
 
             switch (entry.state) {
-                .waiting => |batch| batch.release(device),
+                .waiting => |batch| {
+                    self.queued -= batch.len;
+                    self.stats.expired_packets += batch.len;
+                    batch.release(device);
+                },
                 .resolved => |translation| self.used_identifications.unset(translation.identification),
             }
             self.table.removeByPtr(item.key_ptr);
@@ -193,18 +219,24 @@ pub const IPv4FragmentTable = struct {
                 }
             }
             const evicted = victim orelse return error.FragmentTableFull;
+            self.stats.evicted_entries += 1;
+            switch (self.table.get(evicted).?.state) {
+                .waiting => |batch| self.stats.evicted_packets += batch.len,
+                .resolved => {},
+            }
             self.removeEntry(evicted, device);
         }
 
         const entry = self.table.getOrPutAssumeCapacity(key).value_ptr;
         entry.* = .{ .deadline = now.addDuration(self.timeout) };
+        self.stats.entries_high_water = @max(self.stats.entries_high_water, self.table.count());
         return entry;
     }
 };
 
 test "fragment table drains queued buffers and reclaims expired entries" {
     const TestNic = struct {
-        released: [2][]u8 = undefined,
+        released: [3][]u8 = undefined,
         len: usize = 0,
 
         fn release(ctx: *anyopaque, buffer: []u8) void {
@@ -266,4 +298,15 @@ test "fragment table drains queued buffers and reclaims expired entries" {
 
     try std.testing.expectEqual(@as(usize, 1), nic.len);
     try std.testing.expect(nic.released[0].ptr == first[0..].ptr);
+    try std.testing.expect((try table.append(next_key, &first, device)) == .queued);
+    try std.testing.expect(nic.released[1].ptr == second[0..].ptr);
+    try std.testing.expectEqual(@as(usize, 1), table.queued);
+    try std.testing.expectEqualDeep(IPv4FragmentTable.Stats{
+        .entries_high_water = 1,
+        .queued_high_water = 2,
+        .batch_high_water = 2,
+        .expired_packets = 1,
+        .evicted_entries = 1,
+        .evicted_packets = 1,
+    }, table.stats);
 }

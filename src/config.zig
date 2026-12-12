@@ -3,12 +3,14 @@
 const std = @import("std");
 const Router = @import("router");
 const ArpWaitersTable = Router.Tables.ArpWaitersTable.ArpWaitersTable;
+const IPv4FragmentTable = Router.Tables.IPv4FragmentTable.IPv4FragmentTable;
 
 pub const Config = struct {
     lan_rx_buffer_count: usize = 0,
     wan_rx_buffer_count: usize = 0,
     shared_nic_buffer_count: ?usize = null,
     tx_queue_capacity: usize = 1024,
+    hardware_tx_buffer_count: ?usize = null,
 
     fragment_capacity: u32 = 127,
     arp_waiters_capacity: usize = 127,
@@ -18,10 +20,23 @@ pub const Config = struct {
     arp_waiters_timeout_seconds: u32 = 2,
     fragment_timeout_seconds: u32 = 30,
 
-    pub const transient_buffers: usize = 2; // the up to one rx and one tx buffer any handler path may hold
+    // Reassembly can hold the ingress frame while emitting a fragment and
+    // allocating an ARP request for that fragment.
+    pub const transient_buffers: usize = 3;
 
     pub fn fragmentBuffers(self: Config) !usize {
-        return std.math.mul(usize, self.fragment_capacity, 16);
+        return std.math.mul(usize, self.fragment_capacity, IPv4FragmentTable.MAX_PENDING_FRAGMENTS);
+    }
+
+    /// RX descriptors already have their own posted buffers in a shared NIC.
+    pub fn requiredSharedNicBuffers(self: Config) !usize {
+        const tx = self.hardware_tx_buffer_count orelse try std.math.mul(usize, 2, self.tx_queue_capacity);
+        if (tx == 0) return error.InvalidConfig;
+
+        const per_worker = try std.math.add(usize, try self.fragmentBuffers(), transient_buffers);
+        const workers = try std.math.mul(usize, 2, per_worker);
+        const held = try std.math.add(usize, workers, ArpWaitersTable.buffer_capacity);
+        return std.math.add(usize, tx, held);
     }
 
     pub fn validate(self: Config) !void {
@@ -37,15 +52,7 @@ pub const Config = struct {
             return error.InvalidTimeout;
 
         if (self.shared_nic_buffer_count) |available| {
-            if (self.tx_queue_capacity == 0) return error.InvalidConfig;
-            const per_iface = try std.math.add(usize, try self.fragmentBuffers(), self.tx_queue_capacity);
-            const per_worker = try std.math.add(usize, per_iface, transient_buffers);
-            const needed = try std.math.add(
-                usize,
-                try std.math.mul(usize, 2, per_worker),
-                ArpWaitersTable.buffer_capacity,
-            );
-            if (needed > available) return error.InsufficientSharedNicBuffers;
+            if (try self.requiredSharedNicBuffers() > available) return error.InsufficientSharedNicBuffers;
             return;
         }
 
@@ -94,6 +101,7 @@ pub fn load(
         else
             null,
         .tx_queue_capacity = parsed.value.tx_queue_capacity orelse base.tx_queue_capacity,
+        .hardware_tx_buffer_count = base.hardware_tx_buffer_count,
         .fragment_capacity = parsed.value.fragment_capacity orelse base.fragment_capacity,
         .arp_waiters_capacity = parsed.value.arp_waiters_capacity orelse base.arp_waiters_capacity,
         .arp_capacity = parsed.value.arp_capacity orelse base.arp_capacity,
@@ -141,16 +149,29 @@ test "load reads JSON and keeps defaults for missing fields" {
 }
 
 test "shared NIC budget charges both TX rings to the same packet pool" {
-    var cfg: Config = .{ .shared_nic_buffer_count = 8164 };
+    var cfg: Config = .{ .shared_nic_buffer_count = 8166 };
     try cfg.validate();
-    cfg.shared_nic_buffer_count = 8163;
+    cfg.shared_nic_buffer_count = 8165;
     try std.testing.expectError(error.InsufficientSharedNicBuffers, cfg.validate());
 
     cfg.shared_nic_buffer_count = 8192;
     cfg.tx_queue_capacity = 2048;
     try std.testing.expectError(error.InsufficientSharedNicBuffers, cfg.validate());
-    cfg.shared_nic_buffer_count = 10_212;
+    cfg.shared_nic_buffer_count = 10_214;
     try cfg.validate();
     cfg.tx_queue_capacity = 0;
     try std.testing.expectError(error.InvalidConfig, cfg.validate());
+}
+
+test "shared NIC budget uses the combined hardware TX capacities" {
+    var cfg: Config = .{
+        .shared_nic_buffer_count = 0,
+        .hardware_tx_buffer_count = 4095 + 63,
+    };
+    const needed = try cfg.requiredSharedNicBuffers();
+    try std.testing.expectEqual(10_276, needed);
+    cfg.shared_nic_buffer_count = needed;
+    try cfg.validate();
+    cfg.shared_nic_buffer_count = needed - 1;
+    try std.testing.expectError(error.InsufficientSharedNicBuffers, cfg.validate());
 }

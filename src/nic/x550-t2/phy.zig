@@ -2,7 +2,7 @@
 const std = @import("std");
 const Router = @import("router");
 
-const Bar = Router.Nic.X550Registers.Bar;
+const Bar = Router.Nic.X550.Registers.Bar;
 
 const driver_semaphore = 1;
 const register_semaphore = 1 << 31;

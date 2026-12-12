@@ -9,7 +9,7 @@ const Runtime = Router.Runtime;
 const State = Router.State;
 const ViewStack = Router.Protocols.ViewStack;
 const WanIngress = Router.Debug.WanIngress;
-const X550 = Router.Nic.X550;
+const X550 = Router.Nic.X550.Driver;
 
 const loadConfig = Router.Config.load;
 const tickLan = Router.Protocols.DHCPv4.tickLan;
@@ -28,6 +28,11 @@ fn stop(_: std.posix.SIG) callconv(.c) void {
 
 fn run(io: std.Io, driver: *X550.Nic, iface: IFace) void {
     const nic = driver.api();
+    const fragment_table = switch (iface) {
+        .lan => &State.lan_fragment_table,
+        .wan => &State.wan_fragment_table,
+    };
+    var previous_fragments = fragment_table.stats;
     WanIngress.enabled = iface == .wan;
     defer if (iface == .wan) WanIngress.flush();
 
@@ -43,6 +48,24 @@ fn run(io: std.Io, driver: *X550.Nic, iface: IFace) void {
         if (now >= next_rx_sample) {
             next_rx_sample = now + 1000;
             driver.reportRxDrops(iface);
+            const fragments = fragment_table.stats;
+            if (!std.meta.eql(fragments, previous_fragments)) {
+                std.log.scoped(.fragments).info(
+                    "iface={t} entries_high_water={d} queued_high_water={d} batch_high_water={d} " ++
+                        "expired_packets={d} evicted_entries={d} evicted_packets={d} batch_full_drops={d}",
+                    .{
+                        iface,
+                        fragments.entries_high_water,
+                        fragments.queued_high_water,
+                        fragments.batch_high_water,
+                        fragments.expired_packets,
+                        fragments.evicted_entries,
+                        fragments.evicted_packets,
+                        fragments.batch_full_drops,
+                    },
+                );
+                previous_fragments = fragments;
+            }
             if (iface == .wan) WanIngress.flush();
         }
 
@@ -145,13 +168,13 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, siblings[0], siblings[1])) return error.ExpectedDistinctPhysicalCores;
 
     var cfg = try loadConfig(init.gpa, init.io, config_path, .{
-        .shared_nic_buffer_count = X550.usable_frames,
+        .shared_nic_buffer_count = X550.max_usable_frames,
+        .hardware_tx_buffer_count = X550.tx_capacity,
     });
-    if (cfg.shared_nic_buffer_count == null or cfg.shared_nic_buffer_count.? > X550.usable_frames)
+    if (cfg.shared_nic_buffer_count == null or cfg.shared_nic_buffer_count.? > X550.max_usable_frames)
         return error.InvalidX550BufferBudget;
-    // Both software-pending and hardware-owned TX frames count toward the pool.
-    cfg.tx_queue_capacity = X550.tx_capacity;
     try cfg.validate();
+    cfg.shared_nic_buffer_count = try cfg.requiredSharedNicBuffers();
 
     const signal: std.posix.Sigaction = .{ .handler = .{ .handler = stop }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(.INT, &signal, null);
@@ -159,7 +182,13 @@ pub fn main(init: std.process.Init) !void {
     try linux.sched_setaffinity(0, &lan_mask);
     defer linux.sched_setaffinity(0, &allowed) catch {};
 
-    const driver = try X550.Nic.init(init.gpa, init.io, .{ lan.?, wan.? }, &stopping);
+    const driver = try X550.Nic.init(
+        init.gpa,
+        init.io,
+        .{ lan.?, wan.? },
+        &stopping,
+        cfg.shared_nic_buffer_count.?,
+    );
     defer driver.deinit();
 
     Router.Debug.Cli.enabled = false;

@@ -18,7 +18,7 @@ test {
     _ = Meta.Checksum;
     _ = Meta.View;
     if (@import("builtin").os.tag == .linux) _ = Nic.LinuxPacket;
-    if (@import("builtin").os.tag == .linux and @import("builtin").cpu.arch == .x86_64) _ = Nic.X550;
+    if (@import("builtin").os.tag == .linux and @import("builtin").cpu.arch == .x86_64) _ = Nic.X550.Driver;
     _ = Protocols.Arp;
     _ = Protocols.DHCPv4;
     _ = Protocols.Ethernet;
