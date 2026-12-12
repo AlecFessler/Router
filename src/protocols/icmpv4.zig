@@ -10,6 +10,7 @@ const Ethernet = Router.Protocols.Ethernet;
 const Format = Router.Meta.Format;
 const ICMPv4Fixtures = Router.TestFixtures.ICMPv4;
 const IFace = Router.Nic.Api.IFace;
+const Ingress = Router.Protocols.IPv4.Ingress;
 const IPv4 = Router.Protocols.IPv4.IPv4;
 const IPv4PacketView = Router.Protocols.IPv4.IPv4PacketView;
 const IPv4Protocol = Router.Protocols.IPv4;
@@ -71,9 +72,10 @@ pub fn parse(buffer: []const u8) !ICMPv4PacketView {
 pub fn handle(
     buffer: PacketBuffer,
     device: NicApi,
-    iface: IFace,
+    ingress: Ingress,
     views: *ViewStack,
 ) !void {
+    const iface = ingress.iface();
     var view = try parse(views.getView(.ipv4).get(.payload));
     Cli.enter(.icmpv4, view);
     views.setView(.icmpv4, &view);
@@ -81,7 +83,7 @@ pub fn handle(
     const message_type = view.get(.message_type);
     switch (message_type) {
         .echo_reply, .echo_request => {
-            try Echo.handle(buffer, device, iface, views);
+            try Echo.handle(buffer, device, ingress, views);
         },
         .destination_unreachable => {
             try DestinationUnreachable.handle(buffer, device, iface, views);

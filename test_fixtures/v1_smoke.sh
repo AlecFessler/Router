@@ -3,13 +3,27 @@
 set -eu
 binary=$(realpath "${1:-zig-out/bin/router-v1}")
 test -x "$binary"
+dns_binary=
+dns_link=
+dns_test=
+if [ "$#" -eq 4 ]; then
+    dns_binary=$(realpath "$2")
+    dns_link=$(realpath "$3")
+    dns_test=$(realpath "$4")
+    test -x "$dns_binary"
+else
+    test "$#" -le 1
+fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 timeout 100 unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc \
-    sh -eu -s -- "$binary" "$work" <<'NETNS'
+    sh -eu -s -- "$binary" "$work" "$dns_binary" "$dns_link" "$dns_test" <<'NETNS'
 binary=$1
 work=$2
+dns_binary=$3
+dns_link=$4
+dns_test=$5
 trap 'if [ "$?" -ne 0 ]; then cat "$work"/*.log >&2; fi' EXIT
 cd "$work"
 
@@ -41,18 +55,45 @@ PY
 lan python3 wire_checksums.py phone
 wan python3 wire_checksums.py gateway
 
-wan dnsmasq --no-daemon --conf-file=/dev/null --user=root --group=root --no-resolv --no-hosts \
+wan dnsmasq --log-queries --no-daemon --conf-file=/dev/null --user=root --group=root --no-resolv --no-hosts \
     --dhcp-range=198.51.100.25,198.51.100.25,255.255.255.0,2m --dhcp-option=3,198.51.100.1 \
     --dhcp-leasefile="$work/leases" --pid-file="$work/dnsmasq.pid" --address=/v1.test/198.51.100.1 >isp.log 2>&1 &
 dd if=/dev/urandom of=payload bs=64K count=1 status=none
 wan python3 -u -m http.server 8080 --bind 198.51.100.1 >http.log 2>&1 &
-"$binary" lan wan >router.log 2>&1 & router=$!
+set -- "$binary" lan wan
+if [ -n "$dns_binary" ]; then
+    unshare -n sh -c 'touch dns.ready; exec sleep 100' & resolver=$!
+    until [ -f dns.ready ]; do sleep 0.02; done
+    "$dns_link" "$(command -v busybox)" "$$" "$resolver"
+    nsenter -t "$resolver" -n "$dns_binary" >dns.log 2>&1 &
+    printf '{}' > empty.json
+    set -- "$@" empty.json dns-port
+fi
+python3 - "$work/notify.sock" <<'PYTHON' &
+import socket
+import sys
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+    notify.bind(sys.argv[1])
+    notify.settimeout(5)
+    if notify.recv(256) != b"READY=1":
+        raise SystemExit("Unexpected systemd readiness message")
+PYTHON
+notify=$!
+for n in 1 2 3 4 5 6 7 8 9 10; do
+    if [ -S "$work/notify.sock" ]; then break; fi
+    sleep 0.05
+done
+test -S "$work/notify.sock"
+NOTIFY_SOCKET="$work/notify.sock" "$@" >router.log 2>&1 & router=$!
+wait "$notify"
 
 cat > lease-hook <<'SH'
 #!/bin/sh
 set -eu
 case "$1" in
     bound|renew)
+        test "$dns" = 192.168.86.1
         printf '%s\n' "$ip" > "$interface.lease"
         ip addr replace "$ip/24" dev "$interface"
         if [ "$interface" = phone ]; then ip route replace default via "${router%% *}" dev phone; fi
@@ -81,6 +122,12 @@ test "$(grep -c 'arp iface=lan tx reply sender=192.168.86.1 .* target=192.168.86
 
 lan ping -4 -c 3 -W 1 198.51.100.1
 lan busybox nslookup -type=A v1.test 192.168.86.1 | grep -F 'Address: 198.51.100.1'
+if [ -n "$dns_test" ]; then
+    lan python3 "$dns_test"
+    grep -q 'blocked client=192.168.86.* name=img.blocked.v1.test type=1 transport=udp' dns.log
+    grep -q 'blocked client=192.168.86.* name=img.blocked.v1.test type=28 transport=tcp' dns.log
+    if grep -E 'query.*img.blocked.v1.test ' isp.log; then exit 1; fi
+fi
 lan curl -4 --noproxy '*' --max-time 5 -fsS http://198.51.100.1:8080/payload -o received
 cmp payload received
 grep '^198.51.100.25 .*GET /payload HTTP/1.1" 200' http.log

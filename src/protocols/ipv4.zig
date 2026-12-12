@@ -121,12 +121,25 @@ fn parsePacket(buffer: []const u8, comptime quoted: bool) !IPv4PacketView {
     return view;
 }
 
+pub const Ingress = union(enum) {
+    nic: IFace,
+    resolver,
+
+    pub fn iface(self: Ingress) IFace {
+        return switch (self) {
+            .nic => |port| port,
+            .resolver => .lan,
+        };
+    }
+};
+
 pub fn handle(
     buffer: PacketBuffer,
     device: NicApi,
-    iface: IFace,
+    ingress: Ingress,
     views: *ViewStack,
 ) !void {
+    const iface = ingress.iface();
     const packet = views.getView(.ethernet).get(.payload);
     var view = try parse(packet);
     Cli.enter(.ipv4, view);
@@ -134,6 +147,30 @@ pub fn handle(
 
     const protocol = view.get(.protocol);
     const offset = view.get(.fragment_offset);
+
+    if (iface == .lan and Router.Protocols.Dns.resolver != null and ingress != .resolver and
+        view.fieldCmp(.src, .{ .eq = lan_ip.* })) return buffer.release(device);
+
+    if (ingress == .resolver) {
+        if (!view.fieldCmp(.src, .{ .eq = lan_ip.* })) return buffer.release(device);
+        if (classifyDestination(view.get(.dst)) == .lan)
+            return forward(buffer, device, .lan, view.get(.dst), views);
+
+        const resolvers = Router.Protocols.Dns.resolvers;
+        if (!view.fieldCmp(.dst, .{ .eq = resolvers[0] }) and
+            !view.fieldCmp(.dst, .{ .eq = resolvers[1] })) return buffer.release(device);
+    }
+
+    // Let the resolver kernel reassemble tails. Only a port-53 head is delivered.
+    if (iface == .lan and offset != 0 and view.fieldCmp(.dst, .{ .eq = lan_ip.* }) and
+        (protocol == .udp or protocol == .tcp))
+    {
+        if (Router.Protocols.Dns.resolver) |link| {
+            if (validLanSource(views) and views.getView(.ethernet).get(.vlan_tags).len == 0)
+                link.send(buffer.bytes());
+            return buffer.release(device);
+        }
+    }
 
     const table = if (iface == .lan) lan_fragment_table else wan_fragment_table;
     const key = IPv4FragmentTable.Key.from(view);
@@ -163,7 +200,7 @@ pub fn handle(
                     assembled.setView(.ethernet, &ethernet);
                     assembled.setView(.ipv4, &header);
 
-                    try ICMPv4.handle(.{ .reassembly = frame }, device, iface, &assembled);
+                    try ICMPv4.handle(.{ .reassembly = frame }, device, ingress, &assembled);
                     return buffer.release(device);
                 },
                 .assembling => |pending| if (iface == .lan or pending.has_first) return buffer.release(device),
@@ -209,9 +246,9 @@ pub fn handle(
     }
 
     switch (protocol) {
-        .icmp => try ICMPv4.handle(buffer, device, iface, views),
-        .tcp => try Tcp.handle(buffer, device, iface, views),
-        .udp => try Udp.handle(buffer, device, iface, views),
+        .icmp => try ICMPv4.handle(buffer, device, ingress, views),
+        .tcp => try Tcp.handle(buffer, device, ingress, views),
+        .udp => try Udp.handle(buffer, device, ingress, views),
         else => {
             if (iface == .wan) WanIngress.record(.unsupported_protocol, view);
             Router.Debug.Unhandled.report(
@@ -225,7 +262,7 @@ pub fn handle(
 }
 
 // When an ARP binding exists, only that MAC may send for the LAN address.
-fn validLanSource(views: *ViewStack) bool {
+pub fn validLanSource(views: *ViewStack) bool {
     const ip = views.getView(.ipv4).get(.src);
     if (classifyDestination(ip) != .lan) return false;
     const mac = lan_arp_table.lookup(ip) orelse return true;
@@ -235,7 +272,7 @@ fn validLanSource(views: *ViewStack) bool {
 pub fn forwardNat(
     buffer: PacketBuffer,
     device: NicApi,
-    iface: IFace,
+    ingress: Ingress,
     views: *ViewStack,
     transport_view: anytype,
     comptime fields: struct {
@@ -246,6 +283,7 @@ pub fn forwardNat(
     port_allocator: *PortAllocator,
     timeout: std.Io.Duration,
 ) !void {
+    const iface = ingress.iface();
     const ip_view = views.getView(.ipv4);
     const first_fragment = ip_view.get(.more_fragments);
 
@@ -257,7 +295,7 @@ pub fn forwardNat(
             if (classifyDestination(destination) != .wan)
                 return buffer.release(device);
 
-            if (!validLanSource(views)) return buffer.release(device);
+            if (ingress != .resolver and !validLanSource(views)) return buffer.release(device);
 
             if (ip_view.get(.ttl) <= 1) {
                 return sendTtlExceeded(buffer, device, iface, views);
@@ -492,6 +530,12 @@ pub fn forward(
         return buffer.release(device);
 
     const ip_view = views.getView(.ipv4);
+    if (egress == .lan and std.meta.eql(next_hop, lan_ip.*)) {
+        if (Router.Protocols.Dns.resolver) |link| {
+            link.send(buffer.bytes());
+            return buffer.release(device);
+        }
+    }
     ip_view.setUpdateChecksum(.ttl, ip_view.get(.ttl) - 1, views);
 
     const arp_table = switch (egress) {

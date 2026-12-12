@@ -7,7 +7,7 @@ const Ethernet = Router.Protocols.Ethernet;
 const ICMPv4 = Router.Protocols.ICMPv4;
 const ICMPv4Fixtures = Router.TestFixtures.ICMPv4;
 const ICMPv4PacketView = Router.Protocols.ICMPv4.ICMPv4PacketView;
-const IFace = Router.Nic.Api.IFace;
+const Ingress = Router.Protocols.IPv4.Ingress;
 const IPv4Protocol = Router.Protocols.IPv4;
 const NicApi = Router.Nic.Api.Api;
 const PacketBuffer = Router.PacketBuffer;
@@ -54,9 +54,10 @@ pub fn parse(icmpv4_view: ICMPv4PacketView) !EchoMsgView {
 pub fn handle(
     buffer: PacketBuffer,
     device: NicApi,
-    iface: IFace,
+    ingress: Ingress,
     views: *ViewStack,
 ) !void {
+    const iface = ingress.iface();
     const icmpv4_view = views.getView(.icmpv4);
     var view = try parse(icmpv4_view.*);
     Cli.enter(.echo, view);
@@ -77,7 +78,7 @@ pub fn handle(
         return forwardNat(
             buffer,
             device,
-            iface,
+            ingress,
             views,
             &view,
             .{ .lan = .identifier, .wan = .identifier },

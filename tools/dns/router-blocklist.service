@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh the home router DNS blocklist
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=alecfessler
+TimeoutStartSec=3min
+ExecStart=/bin/bash -o pipefail -c '/home/alecfessler/.local/bin/router-blocklist | /usr/bin/ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o IdentitiesOnly=yes -i /home/alecfessler/.ssh/router-blocklist alec@192.168.1.104'

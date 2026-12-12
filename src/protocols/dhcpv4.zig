@@ -42,7 +42,6 @@ const BROADCAST_MAC: Mac = .{0xff} ** 6;
 const DHCP_HEADER_LEN = 240;
 const MAX_OPTIONS_LEN = 576 - 20 - 8 - DHCP_HEADER_LEN;
 const MIN_OPTIONS_LEN = 300 - DHCP_HEADER_LEN;
-const LAN_DNS = Router.Protocols.Dns.resolvers;
 const LAN_LEASE = std.Io.Duration.fromSeconds(86_400);
 const OFFER_HOLD = std.Io.Duration.fromSeconds(30);
 const INITIAL_RETRY_SECONDS = 4;
@@ -847,7 +846,7 @@ fn transmit(device: NicApi, iface: IFace, tx: Tx) !void {
     if (iface == .lan and tx.kind != .nak) {
         try serializeOption(.subnet_mask, lan_subnet_mask.*, &option_writer);
         try serializeOption(.router, tx.src_ip, &option_writer);
-        try serializeOption(.dns_servers, std.mem.asBytes(&LAN_DNS), &option_writer);
+        try serializeOption(.dns_servers, tx.src_ip, &option_writer);
     }
     try option_writer.writeByte(@intFromEnum(OptionType.end));
     const options_len = @max(option_writer.end, MIN_OPTIONS_LEN);

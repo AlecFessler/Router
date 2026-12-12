@@ -21,7 +21,7 @@ const Frame = struct {
     }
 };
 
-const Port = struct {
+pub const Port = struct {
     fd: i32,
     index: i32,
     mac: Mac,
@@ -35,7 +35,7 @@ const Port = struct {
     tx_mutex: std.Io.Mutex = .init,
     tx_wake: i32 = -1,
 
-    fn open(name: []const u8) !Port {
+    pub fn open(name: []const u8) !Port {
         if (name.len == 0 or name.len >= linux.IFNAMESIZE) return error.InvalidInterfaceName;
         var req = std.mem.zeroes(linux.ifreq);
         @memcpy(req.ifrn.name[0..name.len], name);
@@ -82,7 +82,7 @@ const Port = struct {
         return .{ .fd = fd, .index = index, .mac = mac };
     }
 
-    fn dropped(self: *Port, iface: IFace, reason: []const u8) void {
+    pub fn dropped(self: *Port, iface: IFace, reason: []const u8) void {
         const count = self.drops.fetchAdd(1, .monotonic) + 1;
         if (std.math.isPowerOfTwo(count))
             log.warn("{t} dropped {d} frames, latest reason {s}", .{ iface, count, reason });
@@ -113,7 +113,73 @@ const Port = struct {
         }
     }
 
-    fn reportRxDrops(self: *Port, name: []const u8) void {
+    pub fn read(self: *Port, iface: IFace, buffer: []u8) union(enum) {
+        frame: []u8,
+        empty,
+        failed: linux.E,
+    } {
+        // PACKET_AUXDATA carries the outer VLAN tag when Linux has stripped it.
+        var aux: extern struct {
+            header: linux.cmsghdr,
+            status: linux.TP_STATUS,
+            len: u32,
+            snaplen: u32,
+            mac: u16,
+            net: u16,
+            vlan_tci: u16,
+            vlan_tpid: u16,
+        } = undefined;
+        var source: linux.sockaddr.ll = undefined;
+        var iov = [1]std.posix.iovec{.{ .base = buffer.ptr, .len = buffer.len - 4 }};
+        var msg: linux.msghdr = .{
+            .name = @ptrCast(&source),
+            .namelen = @sizeOf(@TypeOf(source)),
+            .iov = &iov,
+            .iovlen = 1,
+            .control = &aux,
+            .controllen = @sizeOf(@TypeOf(aux)),
+            .flags = 0,
+        };
+
+        const n = linux.recvmsg(self.fd, &msg, linux.MSG.TRUNC);
+        const err = linux.errno(n);
+        if (err != .SUCCESS) {
+            switch (err) {
+                .AGAIN, .INTR => {},
+                .NETDOWN, .NOBUFS => self.dropped(iface, @tagName(err)),
+                else => return .{ .failed = err },
+            }
+            return .empty;
+        }
+
+        if (msg.namelen >= @offsetOf(linux.sockaddr.ll, "pkttype") + 1 and source.pkttype == linux.PACKET.OTHERHOST) {
+            ControlLog.frame(iface, .rx_drop, buffer[0..@min(n, iov[0].len)], "other_host");
+            return .empty;
+        }
+        if (n < linux.ETH.HLEN or n > iov[0].len or msg.flags & linux.MSG.CTRUNC != 0) {
+            ControlLog.frame(iface, .rx_drop, buffer[0..@min(n, iov[0].len)], "truncated");
+            self.dropped(iface, "short or truncated RX frame");
+            return .empty;
+        }
+
+        const has_aux = msg.controllen >= @offsetOf(@TypeOf(aux), "vlan_tpid") + 2 and
+            aux.header.level == linux.SOL.PACKET and aux.header.type == linux.PACKET.AUXDATA;
+        if (!has_aux) return .{ .frame = buffer[0..n] };
+
+        if (aux.status.rx.CSUMNOTREADY or aux.status.rx.GSO_TCP) {
+            ControlLog.frame(iface, .rx_drop, buffer[0..n], "offload_pending");
+            self.dropped(iface, "RX checksum or segmentation still pending");
+            return .empty;
+        }
+        if (!aux.status.rx.VLAN_VALID) return .{ .frame = buffer[0..n] };
+
+        @memmove(buffer[16..][0 .. n - 12], buffer[12..n]);
+        std.mem.writeInt(u16, buffer[12..14], if (aux.status.rx.VLAN_TPID_VALID) aux.vlan_tpid else 0x8100, .big);
+        std.mem.writeInt(u16, buffer[14..16], aux.vlan_tci, .big);
+        return .{ .frame = buffer[0 .. n + 4] };
+    }
+
+    pub fn reportRxDrops(self: *Port, name: []const u8) void {
         // PACKET_STATISTICS returns counters since the previous read and resets them.
         var stats: extern struct { packets: u32, drops: u32 } = undefined;
         var len: linux.socklen_t = @sizeOf(@TypeOf(stats));
@@ -216,15 +282,16 @@ pub const Nic = struct {
         self.ports[@intFromEnum(iface)].reportRxDrops(@tagName(iface));
     }
 
-    pub fn wait(self: *Nic, iface: IFace, timeout_ms: i32) void {
+    pub fn wait(self: *Nic, iface: IFace, timeout_ms: i32, wake_fd: i32) void {
         const port = &self.ports[@intFromEnum(iface)];
         port.tx_mutex.lockUncancelable(self.io);
         const has_tx = port.tx_len != 0;
         port.tx_mutex.unlock(self.io);
 
-        var fd = [2]linux.pollfd{
+        var fd = [3]linux.pollfd{
             .{ .fd = port.fd, .events = linux.POLL.IN | (if (has_tx) linux.POLL.OUT else @as(i16, 0)), .revents = 0 },
             .{ .fd = port.tx_wake, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = wake_fd, .events = linux.POLL.IN, .revents = 0 },
         };
         const rc = linux.poll(&fd, fd.len, timeout_ms);
         if (fd[1].revents & linux.POLL.IN != 0) {
@@ -274,71 +341,19 @@ pub const Nic = struct {
         const self: *Nic = @ptrCast(@alignCast(ctx));
         const port = &self.ports[@intFromEnum(iface)];
         self.flushTx(iface, port);
-        const buffer = nextTxBuffer(ctx, if (iface == .lan) .wan else .lan);
-
-        // PACKET_AUXDATA carries the outer VLAN tag when Linux has stripped it.
-        var aux: extern struct {
-            header: linux.cmsghdr,
-            status: linux.TP_STATUS,
-            len: u32,
-            snaplen: u32,
-            mac: u16,
-            net: u16,
-            vlan_tci: u16,
-            vlan_tpid: u16,
-        } = undefined;
-        var source: linux.sockaddr.ll = undefined;
-        var iov = [1]std.posix.iovec{.{ .base = buffer.ptr, .len = buffer.len - 4 }};
-        var msg: linux.msghdr = .{
-            .name = @ptrCast(&source),
-            .namelen = @sizeOf(@TypeOf(source)),
-            .iov = &iov,
-            .iovlen = 1,
-            .control = &aux,
-            .controllen = @sizeOf(@TypeOf(aux)),
-            .flags = 0,
+        const buffer = nextTxBuffer(self, if (iface == .lan) .wan else .lan);
+        return switch (port.read(iface, buffer)) {
+            .frame => |packet| packet,
+            .empty => blk: {
+                release(self, buffer);
+                break :blk null;
+            },
+            .failed => |err| blk: {
+                release(self, buffer);
+                self.fail(iface, "receive", err);
+                break :blk null;
+            },
         };
-
-        const n = linux.recvmsg(port.fd, &msg, linux.MSG.TRUNC);
-        const err = linux.errno(n);
-        if (err != .SUCCESS) {
-            release(ctx, buffer);
-            switch (err) {
-                .AGAIN, .INTR => {},
-                .NETDOWN, .NOBUFS => port.dropped(iface, @tagName(err)),
-                else => self.fail(iface, "receive", err),
-            }
-            return null;
-        }
-
-        if (msg.namelen >= @offsetOf(linux.sockaddr.ll, "pkttype") + 1 and source.pkttype == linux.PACKET.OTHERHOST) {
-            ControlLog.frame(iface, .rx_drop, buffer[0..@min(n, iov[0].len)], "other_host");
-            release(ctx, buffer);
-            return null;
-        }
-        if (n < linux.ETH.HLEN or n > iov[0].len or msg.flags & linux.MSG.CTRUNC != 0) {
-            ControlLog.frame(iface, .rx_drop, buffer[0..@min(n, iov[0].len)], "truncated");
-            port.dropped(iface, "short or truncated RX frame");
-            release(ctx, buffer);
-            return null;
-        }
-
-        const has_aux = msg.controllen >= @offsetOf(@TypeOf(aux), "vlan_tpid") + 2 and
-            aux.header.level == linux.SOL.PACKET and aux.header.type == linux.PACKET.AUXDATA;
-        if (!has_aux) return buffer[0..n];
-
-        if (aux.status.rx.CSUMNOTREADY or aux.status.rx.GSO_TCP) {
-            ControlLog.frame(iface, .rx_drop, buffer[0..n], "offload_pending");
-            port.dropped(iface, "RX checksum or segmentation still pending");
-            release(ctx, buffer);
-            return null;
-        }
-        if (!aux.status.rx.VLAN_VALID) return buffer[0..n];
-
-        @memmove(buffer[16..][0 .. n - 12], buffer[12..n]);
-        std.mem.writeInt(u16, buffer[12..14], if (aux.status.rx.VLAN_TPID_VALID) aux.vlan_tpid else 0x8100, .big);
-        std.mem.writeInt(u16, buffer[14..16], aux.vlan_tci, .big);
-        return buffer[0 .. n + 4];
     }
 
     fn transmit(ctx: *anyopaque, buffer: []u8) void {

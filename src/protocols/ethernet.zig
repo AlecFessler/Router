@@ -178,7 +178,7 @@ pub fn handle(
     views.setView(.ethernet, &view);
     const ethertype = view.get(.ethertype);
     switch (ethertype) {
-        .ipv4 => try IPv4.handle(buffer, device, iface, views),
+        .ipv4 => try IPv4.handle(buffer, device, .{ .nic = iface }, views),
         .arp => try Arp.handle(buffer, device, iface, views),
         else => {
             Router.Debug.Unhandled.report(

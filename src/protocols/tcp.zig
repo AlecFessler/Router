@@ -5,7 +5,7 @@ const Cli = Router.Debug.Cli;
 const CsvParser = TcpFixtures.CsvParser;
 const Dns = Router.Protocols.Dns;
 const Ethernet = Router.Protocols.Ethernet;
-const IFace = Router.Nic.Api.IFace;
+const Ingress = Router.Protocols.IPv4.Ingress;
 const IPv4PacketView = Router.Protocols.IPv4.IPv4PacketView;
 const IPv4Protocol = Router.Protocols.IPv4;
 const NicApi = Router.Nic.Api.Api;
@@ -73,9 +73,10 @@ pub fn parse(buffer: []const u8, ip_view: IPv4PacketView) !TcpPacketView {
 pub fn handle(
     buffer: PacketBuffer,
     device: NicApi,
-    iface: IFace,
+    ingress: Ingress,
     views: *ViewStack,
 ) !void {
+    const iface = ingress.iface();
     const ip_view = views.getView(.ipv4);
     var view = try parse(ip_view.get(.payload), ip_view.*);
     Cli.enter(.tcp, view);
@@ -87,7 +88,7 @@ pub fn handle(
     return forwardNat(
         buffer,
         device,
-        iface,
+        ingress,
         views,
         &view,
         .{ .lan = .src_port, .wan = .dst_port },
