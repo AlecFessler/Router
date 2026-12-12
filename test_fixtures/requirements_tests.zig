@@ -81,7 +81,8 @@ test "REQ-02 two LAN clients receive distinct usable leases and a client renews"
         try eq(State.lan_subnet_mask, try f.option(ack, .subnet_mask));
         try expect((try f.option(ack, .lease_time)).toSeconds() > 0);
         const dns = try f.option(ack, .dns_servers);
-        try expect(dns.len > 0 and dns[0][0] != 0);
+        try eq(@as(usize, 1), dns.len);
+        try eq(State.lan_ip, dns[0]);
         try expect(State.dhcp_table.lookupByIp(address) != null);
         h.nic.resetLogs();
         try f.boundClient(&h, mac, .{ .message_type = 3, .xid = xid + 100, .ciaddr = address });

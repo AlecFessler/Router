@@ -1,0 +1,24 @@
+#!/bin/sh
+# Both network namespaces are private. Only the two veth endpoints share this link.
+set -eu
+bb=$1
+router_ns=$2
+resolver_ns=$3
+router() { nsenter -t "$router_ns" -n "$@"; }
+resolver() { nsenter -t "$resolver_ns" -n "$@"; }
+
+router "$bb" ip link add dns-port type veth
+router "$bb" ip link set veth0 netns "$resolver_ns"
+resolver "$bb" ip link set veth0 name dns-host
+router "$bb" ip link set dns-port address 02:00:00:00:00:54
+resolver "$bb" ip link set dns-host address 02:00:00:00:00:35
+router "$bb" ip link set dns-port up
+resolver "$bb" ip link set dns-host up
+resolver "$bb" ip addr add 192.168.86.1/32 dev dns-host
+
+resolver "$bb" ip route add 169.254.53.1/32 dev dns-host
+resolver "$bb" ip route add default via 169.254.53.1 dev dns-host
+resolver "$bb" arp -i dns-host -s 169.254.53.1 02:00:00:00:00:54
+# The packet NIC requires complete wire checksums and MTU-sized segments.
+resolver ethtool -K dns-host tx off tso off gso off gro off
+router ethtool -K dns-port gro off

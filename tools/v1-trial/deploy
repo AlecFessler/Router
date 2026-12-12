@@ -17,7 +17,10 @@ ports=("$wan" "$lan")
 state=/var/lib/router-v1-trial
 service=router-v1-trial.service
 holder=router-v1-netns.service
+dns_holder=router-dns-netns.service
+dns_service=router-dns.service
 bb="$dir/busybox"
+previous=/home/alec/router-v1
 
 die() { echo "$*" >&2; exit 1; }
 connection() { nmcli -g GENERAL.CON-UUID device show "$1"; }
@@ -57,7 +60,7 @@ preflight() {
     for id in "${profiles[@]}"; do
         [[ $(nmcli -g connection.autoconnect connection show uuid "$id") == yes ]] || die "Unexpected autoconnect setting for $id."
     done
-    for unit in "$service" "$holder"; do
+    for unit in "$service" "$holder" "$dns_service" "$dns_holder"; do
         [[ $(systemctl show -p LoadState --value "$unit") == not-found ]] || die "$unit already exists."
     done
 }
@@ -70,6 +73,9 @@ restore() {
     fi
 
     if systemctl is-active --quiet "$service"; then systemctl stop "$service"; fi
+    for unit in "$dns_service" "$dns_holder"; do
+        if systemctl is-active --quiet "$unit"; then systemctl stop "$unit"; fi
+    done
     local pid dev gro lro id
     pid=$(systemctl show -p MainPID --value "$holder")
     if [[ $pid != 0 && -e /proc/$pid/ns/net ]]; then
@@ -99,6 +105,121 @@ restore() {
     echo "Fiber and Google are bridged again. Trial logs are in $dir/router-events.log."
 }
 
+start_dns() {
+    local pid=$1 i
+    systemd-run --collect --service-type=exec --unit="$dns_holder" -p PrivateNetwork=yes /bin/sleep infinity
+    local dns_pid
+    dns_pid=$(systemctl show -p MainPID --value "$dns_holder")
+    "$dir/dns-link" "$bb" "$pid" "$dns_pid"
+
+    systemd-run --collect --service-type=exec --unit="$dns_service" \
+        -p "NetworkNamespacePath=/proc/$dns_pid/ns/net" -p User=alec -p Restart=on-failure \
+        -p AmbientCapabilities=CAP_NET_BIND_SERVICE -p CapabilityBoundingSet=CAP_NET_BIND_SERVICE \
+        -p NoNewPrivileges=yes -p "WorkingDirectory=$dir" -p UMask=0077 \
+        -p "StandardError=append:$dir/dns-events.log" "$dir/router-dns"
+    for ((i=0; i<50; i++)); do
+        if grep -q '0156A8C0:0035' "/proc/$dns_pid/net/udp" &&
+            grep -q '0156A8C0:0035 .* 0A ' "/proc/$dns_pid/net/tcp"; then break; fi
+        sleep 0.1
+    done
+    grep -q '0156A8C0:0035' "/proc/$dns_pid/net/udp" &&
+        grep -q '0156A8C0:0035 .* 0A ' "/proc/$dns_pid/net/tcp" || die "DNS sockets did not open."
+}
+
+start_router() {
+    local bundle=$1 pid=$2
+    shift 2
+    systemd-run --collect --service-type=exec --unit="$service" \
+        -p "NetworkNamespacePath=/proc/$pid/ns/net" -p User=alec -p AmbientCapabilities=CAP_NET_RAW \
+        -p CapabilityBoundingSet=CAP_NET_RAW -p NoNewPrivileges=yes -p "WorkingDirectory=$bundle" \
+        "$bundle/router-v1" "$lan" "$wan" "$bundle/config.json" "$@"
+}
+
+# A collected transient unit must release its name before the replacement starts.
+stop_router() {
+    systemctl stop "$service" || return 1
+    local i
+    for ((i=0; i<100; i++)); do
+        if [[ $(systemctl show -p LoadState --value "$service") == not-found ]]; then return 0; fi
+        sleep 0.05
+    done
+    return 1
+}
+
+check_handoff() {
+    (cd "$dir" && sha256sum --quiet -c SHA256SUMS)
+    (cd "$previous" && sha256sum --quiet -c SHA256SUMS)
+    [[ -d $state && $previous != "$dir" ]] || die "Expected the original v1 trial."
+    [[ $(connection enp5s0) == "$management_id" ]] || die "Management connection changed."
+    systemctl is-active --quiet "$holder" && systemctl is-active --quiet "$service" || die "Expected an active v1 trial."
+    local old_pid holder_pid unit dev
+    old_pid=$(systemctl show -p MainPID --value "$service")
+    holder_pid=$(systemctl show -p MainPID --value "$holder")
+    [[ $old_pid != 0 && $holder_pid != 0 ]] || die "Missing trial process."
+    cmp -s "/proc/$old_pid/cmdline" <(printf '%s\0' "$previous/router-v1" "$lan" "$wan" "$previous/config.json") ||
+        die "The running router is not the original v1 bundle."
+    [[ $(systemctl show -p NetworkNamespacePath --value "$service") == "/proc/$holder_pid/ns/net" ]] ||
+        die "Unexpected router network namespace."
+    for unit in "$dns_service" "$dns_holder"; do
+        [[ $(systemctl show -p LoadState --value "$unit") == not-found ]] || die "$unit already exists."
+    done
+    for dev in "$lan" "$wan"; do
+        grep -q "^[[:space:]]*$dev:" "/proc/$old_pid/net/dev" || die "Missing data port $dev."
+    done
+    if grep -q '^[[:space:]]*dns-port:' "/proc/$old_pid/net/dev"; then die "Resolver link already exists."; fi
+}
+
+recover_handoff() {
+    local result=$1 pid=$2 switching=$3 unit
+    trap - EXIT
+    set +e
+    if (( switching )); then
+        if [[ $(systemctl show -p LoadState --value "$service") != not-found ]]; then stop_router; fi
+    fi
+    for unit in "$dns_service" "$dns_holder"; do
+        if [[ $(systemctl show -p LoadState --value "$unit") != not-found ]]; then systemctl stop "$unit"; fi
+    done
+    if nsenter -t "$pid" -n "$bb" ip link show dev dns-port >/dev/null 2>&1; then
+        nsenter -t "$pid" -n "$bb" ip link del dev dns-port
+    fi
+    if (( switching )); then
+        if start_router "$previous" "$pid"; then
+            echo "Restarted the original v1 router." >&2
+        else
+            echo "Original router did not start. Restoring the bridge." >&2
+            (set -e; restore)
+        fi
+    fi
+    exit "$result"
+}
+
+handoff() {
+    check_handoff
+    local pid offset=0 i
+    pid=$(systemctl show -p MainPID --value "$holder")
+    [[ -r $state/$lan && -r $state/$wan ]] || die "Missing bridge recovery record."
+    # Keep the old process forwarding until the private DNS sockets are listening.
+    trap "recover_handoff \$? $pid 0" EXIT
+    start_dns "$pid"
+    if [[ -f $dir/router-events.log ]]; then offset=$(stat -c %s "$dir/router-events.log"); fi
+
+    trap "recover_handoff \$? $pid 1" EXIT
+    stop_router
+    start_router "$dir" "$pid" dns-port
+    for ((i=0; i<120; i++)); do
+        systemctl is-active --quiet "$service" && systemctl is-active --quiet "$dns_service" ||
+            die "Replacement router or resolver exited."
+        if [[ -f $dir/router-events.log ]] &&
+            tail -c "+$((offset + 1))" "$dir/router-events.log" | grep -F ' dhcp iface=wan lease_bound ' >/dev/null; then
+            trap - EXIT
+            echo "DNS-enabled router acquired its WAN lease."
+            return
+        fi
+        sleep 1
+    done
+    die "No new WAN lease within 120 seconds."
+}
+
 deploy() {
     preflight
     local dev gro lro id pid log_size
@@ -119,6 +240,8 @@ deploy() {
     [[ $pid != 0 && -e /proc/$pid/ns/net && ! /proc/$pid/ns/net -ef /proc/self/ns/net ]] || die "Missing private network namespace."
     nsenter -t "$pid" -n sysctl -qw net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 net.ipv4.ip_forward=0
 
+    start_dns "$pid"
+
     # Keep a reboot from bridging Wi-Fi directly to the fiber while Google is in AP mode.
     for id in "${profiles[@]}"; do nmcli connection modify uuid "$id" connection.autoconnect no; done
     nmcli device disconnect "$lan"
@@ -135,10 +258,7 @@ deploy() {
 
     log_size=0
     if [[ -f $dir/router-events.log ]]; then log_size=$(stat -c %s "$dir/router-events.log"); fi
-    systemd-run --collect --service-type=exec --unit="$service" \
-        -p "NetworkNamespacePath=/proc/$pid/ns/net" -p User=alec -p AmbientCapabilities=CAP_NET_RAW \
-        -p CapabilityBoundingSet=CAP_NET_RAW -p NoNewPrivileges=yes -p "WorkingDirectory=$dir" \
-        "$dir/router-v1" "$lan" "$wan" "$dir/config.json"
+    start_router "$dir" "$pid" dns-port
 
     for ((i=0; i<50; i++)); do
         systemctl is-active --quiet "$service" || die "Router exited. Check journalctl -u $service."
@@ -152,13 +272,18 @@ deploy() {
     die "Router did not log startup."
 }
 
-if [[ $# == 1 && $1 == --preflight ]]; then preflight; echo "Verified bundle, X550, bridge and management profiles."; exit 0; fi
+if [[ $# == 1 && $1 == --preflight ]]; then
+    if [[ $action == handoff ]]; then check_handoff; else preflight; fi
+    echo "Preflight passed."
+    exit 0
+fi
 if [[ $# == 0 ]]; then
-    case "$action" in deploy|restore-bridge) ;; *) die "Unknown action $action." ;; esac
+    case "$action" in deploy|restore-bridge|handoff) ;; *) die "Unknown action $action." ;; esac
     echo "Switch progress: sudo journalctl -fu router-v1-switch. DHCP/ARP: tail -F $dir/router-events.log"
     if sudo systemd-run --wait --collect --service-type=exec --unit=router-v1-switch "$dir/$action" --worker; then
         case "$action" in
             deploy) echo "Router started. Watch $dir/router-events.log for the WAN and LAN leases." ;;
+            handoff) echo "Handoff complete. Watch $dir/dns-events.log for blocked queries." ;;
             restore-bridge) echo "Original bridge verified." ;;
         esac
     else
@@ -173,6 +298,7 @@ fi
 exec 9>/run/lock/router-v1-trial.lock
 flock -n 9 || die "Another switch is in progress."
 case "$action" in
+    handoff) handoff ;;
     deploy) deploy ;;
     restore-bridge) restore ;;
     *) die "Unknown action $action." ;;

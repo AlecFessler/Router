@@ -1,0 +1,14 @@
+#!/bin/bash
+set -euo pipefail
+export LC_ALL=C
+cd "$HOME/router-v1"
+umask 077
+read -r digest
+[[ $digest =~ ^[0-9a-f]{64}$ ]]
+file=$(mktemp .dns-blocklist.XXXXXXXX)
+trap 'rm -f -- "$file"' EXIT
+head -c 8388609 > "$file"
+(( $(stat -c %s "$file") <= 8388608 ))
+printf '%s  %s\n' "$digest" "$file" | sha256sum --status -c -
+if ! cmp -s "$file" dns-blocklist.txt; then mv -T "$file" dns-blocklist.txt; fi
+echo "Installed $digest"

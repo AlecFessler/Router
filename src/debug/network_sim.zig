@@ -481,7 +481,7 @@ pub const Peer = struct {
                 try options.writeAll(id);
             }
             if (!std.meta.eql(address, IPv4{ 0, 0, 0, 0 })) try options.writeAll(&.{ 51, 4, 0, 1, 0x51, 0x80 });
-            if (kind != .nak) try options.writeAll(&(.{ 1, 4 } ++ mask ++ .{ 3, 4 } ++ lan ++ .{ 6, 8 } ++ dns ++ .{ 8, 8, 4, 4 }));
+            if (kind != .nak) try options.writeAll(&(.{ 1, 4 } ++ mask ++ .{ 3, 4 } ++ lan ++ .{ 6, 4 } ++ lan));
         }
         try options.writeByte(255);
         var buf: [2048]u8 = undefined;

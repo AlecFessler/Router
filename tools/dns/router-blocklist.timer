@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh the home router DNS blocklist daily
+
+[Timer]
+OnCalendar=*-*-* 12:15:00 UTC
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

@@ -27,6 +27,8 @@ pub fn step(self: *@This(), peer: *Sim.Peer, phase: Sim.Scenarios.Lifecycle) !vo
         const random = prng.random();
         self.job.lan_address = .{ 192, 168, 86, random.intRangeAtMost(u8, 32, 127) };
         self.job.source_port = random.intRangeAtMost(u16, 58000, 58999);
+        self.job.choice.kind = .dns_udp;
+        self.job.remote = Sim.dns;
         self.job.remote_port = 53;
         self.job.choice.token = random.int(u32);
     }
@@ -60,17 +62,17 @@ pub fn step(self: *@This(), peer: *Sim.Peer, phase: Sim.Scenarios.Lifecycle) !vo
             const reply = try Dhcp.parse(ack[42..]);
             var options = std.Io.Reader.fixed(reply.get(.options));
             var mask: IPv4 = @splat(0);
+            var advertised_dns: IPv4 = @splat(0);
             while (try Dhcp.parseOption(&options)) |option| switch (option) {
                 .subnet_mask => |ip| mask = ip,
                 .router => |ips| self.gateway = ips[0],
-                .dns_servers => |ips| job.remote = ips[network.seed % ips.len],
+                .dns_servers => |ips| advertised_dns = ips[0],
                 else => {},
             };
-            // The advertised resolver is off-link. The advertised gateway must be on this LAN.
             const local: u32 = @bitCast(host);
             const bits: u32 = @bitCast(mask);
             if (local & bits != @as(u32, @bitCast(self.gateway)) & bits or
-                local & bits == @as(u32, @bitCast(job.remote)) & bits) return error.WrongStaticRoute;
+                !std.meta.eql(advertised_dns, self.gateway)) return error.WrongStaticRoute;
         },
         .static_dns_query => {
             try peer.inject(try Sim.arp(alloc, mac, host, self.gateway, null));
